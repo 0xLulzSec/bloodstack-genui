@@ -75,8 +75,8 @@ test "javascript and other unsafe urls are rejected" {
 }
 
 test "safe urls are accepted" {
-    for href in ["https://example.com/a?b=1&c=2", "http://example.com",
-                 "/local/path", "./sibling", "../up", "#section",
+    for href in ["https://example.com/a?b=1&c=2",
+                 "/local/path", "./sibling", "#section",
                  "page.html", "mailto:team@example.com", "tel:+62-812-3456"] {
         assert validate(link("x", href)) is .Ok(_)
     }
@@ -696,4 +696,90 @@ test "audit: url query fragment and double-encoded extensions" {
         assert validate(image(src, "x")) is .Err(_)
     }
     assert validate(link("x", "/x%252esvg")) is .Err(_)
+}
+
+test "hardening GENUI-03/Rumi: quadruple-encoded svg and traversal rejected" {
+    // Rumi batch45: quadruple-encoded extension must not slip past a
+    // fixed 3-pass decode; same for link and image (ERR-011).
+    for src in ["/x%2525252esvg", "/x%2525252525252525252525252esvg",
+                "/x%2esvg%ff", "https://cdn.example.com/x%2525252esvg"] {
+        assert validate(image(src, "x")) is .Err(_)
+    }
+    assert validate(link("x", "/x%2525252esvg")) is .Err(_)
+    assert validate(image("/a%2525252epng", "x")) is .Ok(_)
+    // Parent-directory traversal in any encoding layer.
+    for href in ["../admin/delete", "/a/../../b", "a/../b",
+                 "%2e%2e/admin", "%252e%252e%252fadmin",
+                 "https://example.com/../admin", "..\\admin",
+                 "%2e%2e%5cadmin"] {
+        assert validate(link("x", href)) is .Err(_)
+    }
+    assert validate(image("../secret.png", "x")) is .Err(_)
+    assert validate(link("x", "./sibling")) is .Ok(_)
+    assert validate(link("x", "/a/b..c/d")) is .Ok(_)
+    assert validate(link("x", "https://example.com/a?next=../x")) is .Ok(_)
+}
+
+test "hardening GENUI-03: plain http rejected for link and image" {
+    assert validate(link("x", "http://example.com")) is .Err(_)
+    assert validate(image("http://tracker.example/p.gif", "x")) is .Err(_)
+    assert validate(link("x", "https://example.com")) is .Ok(_)
+    assert validate(image("https://cdn.example.com/p.gif", "x")) is .Ok(_)
+}
+
+test "hardening GENUI-04: duplicate field names rejected per form" {
+    let dup = form("go", [input("email", "A"), input("email", "B")])
+    assert validate(dup) is .Err(_)
+    assert joined(errors_of(dup)).contains("duplicate field name")
+    let mixed = form("go", [input("note", "A"), textarea("note", "B")])
+    assert validate(mixed) is .Err(_)
+    // Same name in two different forms is fine.
+    let two_forms = stack([
+        form("a.go", [input("email", "A")]),
+        form("b.go", [input("email", "B")]),
+    ])
+    assert validate(two_forms) is .Ok(_)
+}
+
+test "hardening GENUI-04: form csrf_token and autocomplete" {
+    let html = html_of(form("go", [input("q", "Q")])
+        .with_text_prop("autocomplete", "off")
+        .with_text_prop("csrf_token", "abcDEF1234567890-_xyz"))
+    assert html.contains("autocomplete=\"off\"")
+    assert html.contains("name=\"_csrf\" value=\"abcDEF1234567890-_xyz\"")
+    assert validate(form("go", []).with_text_prop("csrf_token", "short")) is .Err(_)
+    assert validate(form("go", []).with_text_prop("csrf_token", "\"><script>alert(1)</script>")) is .Err(_)
+    assert validate(form("go", []).with_text_prop("autocomplete", "evil")) is .Err(_)
+}
+
+test "hardening GENUI-01/02/05: non-ascii json, many ids, wide builder" {
+    let json = to_json(text_node("café — 😀"))
+    assert json.contains("café — 😀")
+    // Many unique ids validate (Map-based uniqueness, not O(n^2) scan);
+    // a duplicate among them is still caught.
+    let children = Vec.new<Node>()
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        children.push(text_node("x").with_text_prop("id", "n${i}"))
+        i = i + 1
+    }
+    let wide = node("stack").with_children(children)
+    let limits = Limits { max_depth: 32, max_nodes: 2000,
+                          max_children: 1000, max_text_len: 10000 }
+    assert validate_with(wide, limits) is .Ok(_)
+    let dup_children = Vec.new<Node>()
+    dup_children.push(text_node("x").with_text_prop("id", "same"))
+    dup_children.push(text_node("y").with_text_prop("id", "same"))
+    assert validate(node("stack").with_children(dup_children)) is .Err(_)
+    // Oversized JSON spec is rejected by the value cap, not parsed whole.
+    let big = "{\"component\":\"stack\",\"children\":["
+    let j: u64 = 0
+    loop {
+        if j >= 5000 { break }
+        big.push("{},")
+        j = j + 1
+    }
+    big.push("{}]}")
+    assert render_json(big) is .Err(_)
 }
