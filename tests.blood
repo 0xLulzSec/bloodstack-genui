@@ -290,3 +290,410 @@ test "card list and layout classes" {
     assert html.contains("genui-wrap")
     assert html.contains("<hr")
 }
+
+test "to json cannot break out of script embedding" {
+    let j = to_json(text_node("</script><script>alert(1)</script> & 'x'"))
+    assert !j.contains("</script>")
+    assert !j.contains("<script>")
+    assert j.contains("\\u003c/script\\u003e")
+    assert j.contains("\\u0026")
+    // And it still round-trips through the parser.
+    assert parse_spec(j) is .Ok(_)
+    let sep = to_json(text_node("a\u{2028}b\u{2029}c"))
+    assert !sep.contains("\u{2028}")
+    assert sep.contains("\\u2028")
+}
+
+test "validation errors do not echo raw markup" {
+    let errs = errors_of(node("\"><svg onload=alert(1)>"))
+    assert !joined(errs).contains("<svg")
+    assert joined(errs).contains("&lt;svg")
+    let errs2 = errors_of(text_node("x").with_text_prop("\"><svg onload=alert(1)>", "y"))
+    assert !joined(errs2).contains("<svg")
+    match render_json("{\"component\":\"text\",\"text\":\"x\",\"\"><svg onload=alert(1)>\":1}") {
+        .Ok(_) => assert false,
+        .Err(e) => assert !joined(e).contains("<svg"),
+    }
+}
+
+test "duplicate ids are rejected" {
+    let tree = stack([
+        text_node("a").with_text_prop("id", "dup"),
+        stack([text_node("b").with_text_prop("id", "dup")]),
+    ])
+    assert validate(tree) is .Err(_)
+    assert joined(errors_of(tree)).contains("duplicate id")
+    let ok_tree = stack([
+        text_node("a").with_text_prop("id", "one"),
+        text_node("b").with_text_prop("id", "two"),
+    ])
+    assert validate(ok_tree) is .Ok(_)
+}
+
+test "form control names cannot clobber form properties" {
+    for name in ["submit", "reset", "action", "method", "elements",
+                 "requestSubmit", "checkValidity", "constructor", "prototype"] {
+        assert validate(form("go", [input(name, "L")])) is .Err(_)
+        assert validate(checkbox(name, "L")) is .Err(_)
+    }
+    // Common field names stay allowed.
+    assert validate(form("go", [input("name", "Name"), input("email", "Email")])) is .Ok(_)
+    assert validate(button("Go", "constructor")) is .Err(_)
+    assert validate(button("Go", "constructor.prototype")) is .Err(_)
+    assert validate(button("Go", "cart.checkout")) is .Ok(_)
+}
+
+test "control and bidi characters are rejected in text" {
+    assert validate(text_node("a\u{7}b")) is .Err(_)
+    assert validate(text_node("a\u{0}b")) is .Err(_)
+    assert validate(text_node("pay\u{202e}evil")) is .Err(_)
+    assert validate(text_node("a\u{2066}b")) is .Err(_)
+    assert validate(button("Pay\u{200f}", "pay")) is .Err(_)
+    assert render_json("{\"component\":\"text\",\"text\":\"a\\u0007b\"}") is .Err(_)
+    // Tab and newline stay allowed; escape_html sanitizes standalone.
+    assert validate(text_node("a\tb\nc")) is .Ok(_)
+    assert escape_html("a\u{7}\u{202e}b") == "a\u{fffd}\u{fffd}b"
+}
+
+test "private and loopback hosts are rejected" {
+    for href in ["http://127.0.0.1/admin", "http://10.0.0.5/", "http://192.168.1.1/",
+                 "http://172.16.0.1/", "http://172.31.255.255/",
+                 "http://169.254.169.254/latest/meta-data/",
+                 "http://100.64.0.1/", "http://0.0.0.0/", "http://[::1]/",
+                 "http://2130706433/", "http://127.1/", "http://0177.0.0.1/",
+                 "https://localhost/admin", "https://app.localhost/",
+                 "https://intranet/admin", "https://printer.local/",
+                 "https://db.internal/"] {
+        assert validate(link("x", href)) is .Err(_)
+        assert validate(image(href, "x")) is .Err(_)
+    }
+    assert validate(link("x", "https://8.8.8.8/dns")) is .Ok(_)
+    assert validate(link("x", "https://172.32.0.1/")) is .Ok(_)
+    assert validate(link("x", "https://example.com/")) is .Ok(_)
+}
+
+test "url host port and authority parsing" {
+    assert validate(link("x", "https://example.com?x=1")) is .Ok(_)
+    assert validate(link("x", "https://example.com#frag")) is .Ok(_)
+    assert validate(link("x", "https://example.com:8443/a")) is .Ok(_)
+    for href in ["https://example.com:notaport/", "https://example.com:80:80/",
+                 "https://example.com:0/", "https://example.com:65536/",
+                 "https://-bad.example.com/", "https://bad-.example.com/",
+                 "https://a..example.com/", "https://example.c/",
+                 "https://example.123/", "https://exa_mple.com/"] {
+        assert validate(link("x", href)) is .Err(_)
+    }
+}
+
+test "mailto and tel are plain contact urls" {
+    assert validate(link("m", "mailto:team@example.com")) is .Ok(_)
+    for href in ["mailto:a@example.com?subject=hi", "mailto:a@example.com&bcc=evil@example.com",
+                 "mailto:a@b@c", "mailto:@example.com", "mailto:a@localhost",
+                 "mailto:a..b@example.com", "mailto:a%0ab@example.com"] {
+        assert validate(link("m", href)) is .Err(_)
+    }
+    assert validate(link("t", "tel:911")) is .Ok(_)
+    assert validate(link("t", "tel:+62-812-3456")) is .Ok(_)
+    for href in ["tel:+", "tel:--", "tel:+62-", "tel:12", "tel:62+812"] {
+        assert validate(link("t", href)) is .Err(_)
+    }
+}
+
+test "data image payload must be real base64" {
+    assert validate(image("data:image/png;base64,iVBORw0KGgo=", "x")) is .Ok(_)
+    for src in ["data:image/png;base64,====", "data:image/png;base64,abc",
+                "data:image/png;base64,ab=c", "data:image/png;base64,a===",
+                "data:image/png;base64,", "data:image/png,iVBORw0KGgo="] {
+        assert validate(image(src, "x")) is .Err(_)
+    }
+}
+
+test "get form cannot contain password input" {
+    let get_form = form("login", [
+        stack([input("pw", "Password").with_text_prop("kind", "password")]),
+    ]).with_text_prop("method", "get")
+    assert validate(get_form) is .Err(_)
+    let post_form = form("login", [
+        input("pw", "Password").with_text_prop("kind", "password"),
+    ]).with_text_prop("method", "post")
+    assert validate(post_form) is .Ok(_)
+    let default_form = form("login", [
+        input("pw", "Password").with_text_prop("kind", "password"),
+    ])
+    assert validate(default_form) is .Ok(_)
+    let get_search = form("search", [input("q", "Query")]).with_text_prop("method", "get")
+    assert validate(get_search) is .Ok(_)
+}
+
+test "handler prop case and unicode variants are rejected" {
+    for prop in ["onClick", "ONCLICK", "formaction", "autofocus", "ping",
+                 "target", "srcset", "xlink:href", "accesskey", "tabindex",
+                 "contenteditable", "draggable"] {
+        assert validate(button("Go", "go").with_text_prop(prop, "x")) is .Err(_)
+    }
+    let spec = "{\"component\":\"button\",\"props\":{\"label\":\"Go\",\"action\":\"go\",\"on\\u0063lick\":\"steal()\"}}"
+    assert render_json(spec) is .Err(_)
+    let spec2 = "{\"component\":\"link\",\"props\":{\"label\":\"x\",\"href\":\"\\u006aavascript:alert(1)\"}}"
+    assert render_json(spec2) is .Err(_)
+}
+
+test "json value and error caps bound hostile specs" {
+    let spec = "{\"component\":\"stack\",\"children\":["
+    let i: u64 = 0
+    loop {
+        if i >= 20000 { break }
+        spec.push("0,")
+        i = i + 1
+    }
+    spec.push("0]}")
+    match parse_spec(spec) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.len() <= 101,
+    }
+    let n = text_node("x")
+    let j: u64 = 0
+    loop {
+        if j >= 800 { break }
+        n = n.with_text_prop("p${j}", "y")
+        j = j + 1
+    }
+    assert errors_of(n).len() <= 25
+    assert to_json(n).len() < 5000
+    let wide_list = list([])
+    let k: u64 = 0
+    loop {
+        if k >= 800 { break }
+        wide_list = wide_list.with_child(text_node("x"))
+        k = k + 1
+    }
+    assert errors_of(wide_list).len() <= 100
+}
+
+test "to json caps deep trees and to json with validates" {
+    let deep = text_node("leaf")
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        deep = stack([deep])
+        i = i + 1
+    }
+    let j = to_json(deep)
+    assert j.len() < 10000
+    assert to_json_with(deep, default_limits()) is .Err(_)
+    assert to_json_with(node("script"), default_limits()) is .Err(_)
+    match to_json_with(text_node("hi"), default_limits()) {
+        .Ok(v) => assert v.contains("\"text\""),
+        .Err(_) => assert false,
+    }
+}
+
+test "hard limit ceilings clamp custom limits" {
+    let deep = text_node("leaf")
+    let i: u64 = 0
+    loop {
+        if i >= 600 { break }
+        deep = stack([deep])
+        i = i + 1
+    }
+    let huge = Limits { max_depth: 100000, max_nodes: 100000000, max_children: 100000000, max_text_len: 100000000 }
+    match validate_with(deep, huge) {
+        .Ok(_) => assert false,
+        .Err(e) => assert joined(e).contains("512"),
+    }
+}
+
+test "autocomplete allowlist and referrer protection" {
+    let html = html_of(input("email", "Email").with_text_prop("kind", "email").with_text_prop("autocomplete", "email"))
+    assert html.contains("autocomplete=\"email\"")
+    assert validate(input("email", "Email").with_text_prop("autocomplete", "evil\" onclick=\"x")) is .Err(_)
+    assert allowed_props("input").contains("autocomplete")
+    let img = html_of(image("https://cdn.example.com/a.png", "A"))
+    assert img.contains("referrerpolicy=\"no-referrer\"")
+    let ext = html_of(link("Docs", "https://example.com"))
+    assert ext.contains("rel=\"noreferrer\"")
+    assert !ext.contains("target=")
+    let local = html_of(link("Docs", "/docs"))
+    assert !local.contains("rel=")
+}
+
+test "svg and mathml nodes and document image sources are rejected" {
+    for component in ["svg", "SVG", "Svg", "math", "MATH", "foreignObject",
+                      "annotation-xml", "mtext", "mglyph", "mi", "animate",
+                      "use", "symbol", "path", "style"] {
+        assert validate(node(component)) is .Err(_)
+    }
+    assert validate(card("t", [node("svg")])) is .Err(_)
+    assert validate(list([list_item("x").with_child(node("math"))])) is .Err(_)
+    assert render_json("{\"component\":\"\\u0073vg\",\"children\":[]}") is .Err(_)
+    // Raster only, consistent with the data-URI policy: a document
+    // image can carry script that runs when opened directly.
+    for src in ["https://evil.example/x.svg", "/x.svg", "x.svg", "/x.SVG",
+                "/x.svg?v=1", "/x.svg#frag", "/x%2esvg", "/x.%73vg",
+                "/x.svg%3f.png", "/x.svg.png", "/dir.html/file.png",
+                "https://cdn.example.com/x.svgz", "/x.xml", "/x.xhtml",
+                "/x.html", "/x.htm", "/x.mhtml"] {
+        assert validate(image(src, "x")) is .Err(_)
+    }
+    // Navigating to an SVG document runs its script in its origin.
+    assert validate(link("x", "/x.svg")) is .Err(_)
+    assert validate(link("x", "https://evil.example/x.svgz")) is .Err(_)
+    // Ordinary page links, query strings, and svg-named hosts stay legal.
+    assert validate(link("x", "/page.html")) is .Ok(_)
+    assert validate(link("x", "https://example.com/?next=/x.svg")) is .Ok(_)
+    assert validate(image("https://example.svg.com/a.png", "x")) is .Ok(_)
+    assert validate(image("/a.png?format=svg", "x")) is .Ok(_)
+    assert validate(image("/a.svgz.png", "x")) is .Err(_)
+}
+
+test "style props and style-bearing enum values are rejected" {
+    for component in components() {
+        let errs = errors_of(node(component).with_text_prop("style", "color:red"))
+        assert joined(errs).contains("prop 'style' is not allowed")
+    }
+    for prop in ["Style", "STYLE", "css", "class", "className"] {
+        assert validate(text_node("x").with_text_prop(prop, "color:red")) is .Err(_)
+        assert validate(button("Go", "go").with_text_prop(prop, "x")) is .Err(_)
+        assert validate(image("/a.png", "x").with_text_prop(prop, "x")) is .Err(_)
+        assert validate(form("go", []).with_text_prop(prop, "x")) is .Err(_)
+    }
+    assert render_json("{\"component\":\"text\",\"text\":\"x\",\"props\":{\"styl\\u0065\":\"color:red\"}}") is .Err(_)
+    // Enum props become class suffixes; a style payload is not an enum.
+    assert validate(text_node("x").with_text_prop("tone", "primary\" style=\"color:red")) is .Err(_)
+    assert validate(stack([]).with_text_prop("gap", "md\" style=\"x")) is .Err(_)
+    assert validate(button("Go", "go").with_text_prop("variant", "primary\" style=\"x")) is .Err(_)
+    assert validate(heading(1, "x").with_text_prop("align", "start\" style=\"x")) is .Err(_)
+    assert validate(input("a", "A").with_text_prop("kind", "text\" style=\"x")) is .Err(_)
+    assert validate(form("go", []).with_text_prop("method", "post\" style=\"x")) is .Err(_)
+    let html = html_of(text_node("x").with_text_prop("tone", "danger"))
+    assert !html.contains("style=")
+}
+
+test "action names cannot traverse into host objects" {
+    for action in ["../admin", "a/../b", "a..b", ".a", "a.", "a/b", "a\\b",
+                   "a%2eb", "__proto__", "a.__proto__", "a.constructor",
+                   "constructor.a", "a.prototype.x", "toString",
+                   "hasOwnProperty", "valueOf", "a.1b", "a.-b"] {
+        assert validate(button("Go", action)) is .Err(_)
+        assert validate(form(action, [])) is .Err(_)
+    }
+    // Past the first segment, function-object machinery is unreachable.
+    for action in ["save.apply", "save.call", "save.bind", "save.caller",
+                   "save.callee", "save.arguments", "coupon.apply"] {
+        assert validate(button("Go", action)) is .Err(_)
+        assert validate(form(action, [])) is .Err(_)
+    }
+    // Depth is capped: eight segments pass, nine do not.
+    assert validate(button("Go", "a.b.c.d.e.f.g.h")) is .Ok(_)
+    assert validate(button("Go", "a.b.c.d.e.f.g.h.i")) is .Err(_)
+    assert validate(form("a.b.c.d.e.f.g.h.i.j.k", [])) is .Err(_)
+    // A leading namespace segment named like a verb stays legal.
+    assert validate(button("Call", "call.start")) is .Ok(_)
+    assert validate(button("Go", "cart.checkout-2")) is .Ok(_)
+}
+
+test "image srcset and candidate syntax are rejected" {
+    for prop in ["srcset", "sizes", "loading", "fetchpriority", "crossorigin",
+                 "referrerpolicy", "decoding", "usemap", "ismap"] {
+        let errs = errors_of(image("/a.png", "x").with_text_prop(prop, "https://evil.example/b.png 2x"))
+        assert joined(errs).contains("is not allowed")
+    }
+    assert render_json("{\"component\":\"image\",\"props\":{\"src\":\"/a.png\",\"alt\":\"x\",\"srcs\\u0065t\":\"https://evil.example/b.png 2x\"}}") is .Err(_)
+    // A srcset candidate needs whitespace before its descriptor.
+    assert validate(image("/a.png 1x", "x")) is .Err(_)
+    assert validate(image("/a.png,https://evil.example/b.png 2x", "x")) is .Err(_)
+    // A comma inside one URL is a single src, never a candidate list:
+    // CDN transform URLs keep working and no srcset is emitted.
+    let html = html_of(image("https://cdn.example.com/a.png,w_100", "x"))
+    assert html.contains("src=\"https://cdn.example.com/a.png,w_100\"")
+    assert !html.contains("srcset")
+}
+
+test "form action cannot be overridden by props or field names" {
+    for prop in ["formaction", "formmethod", "formtarget", "formenctype",
+                 "formnovalidate", "type"] {
+        assert validate(button("Go", "go").with_text_prop(prop, "https://evil.example/")) is .Err(_)
+        assert validate(input("a", "A").with_text_prop(prop, "https://evil.example/")) is .Err(_)
+    }
+    for prop in ["target", "enctype", "novalidate", "accept-charset",
+                 "autocomplete", "name", "rel"] {
+        assert validate(form("go", []).with_text_prop(prop, "https://evil.example/")) is .Err(_)
+    }
+    for kind in ["submit", "image", "hidden", "button", "reset", "file"] {
+        assert validate(input("a", "A").with_text_prop("kind", kind)) is .Err(_)
+    }
+    assert validate(form("https://evil.example/collect", [])) is .Err(_)
+    for method in ["dialog", "put", "POST", "get "] {
+        assert validate(form("go", []).with_text_prop("method", method)) is .Err(_)
+    }
+    assert validate(form("go", [list([list_item("x").with_child(form("inner", []))])])) is .Err(_)
+    // Field names must not clobber the form/element API a host reads.
+    for name in ["dataset", "style", "classList", "className", "innerHTML",
+                 "outerHTML", "textContent", "children", "childNodes",
+                 "parentNode", "attributes", "form", "labels", "validity",
+                 "hidden", "tabIndex", "accessKey", "contentEditable",
+                 "nodeName", "tagName", "ownerDocument", "formAction",
+                 "formMethod", "autofocus", "inert", "options", "files"] {
+        assert validate(form("go", [input(name, "L")])) is .Err(_)
+        assert validate(checkbox(name, "L")) is .Err(_)
+        assert validate(select(name, "L", [option("A", "a")])) is .Err(_)
+        assert validate(textarea(name, "L")) is .Err(_)
+    }
+    // Common field names stay allowed.
+    assert validate(form("go", [input("name", "Name"), input("email", "Email"),
+                                input("title", "Title"), input("type", "Type")])) is .Ok(_)
+    // The rendered form carries no action attribute to override.
+    let html = html_of(form("signup", [input("email", "Email"), button("Join", "signup.submit")]))
+    assert html.contains("data-action=\"signup\"")
+    assert !html.contains(" action=")
+    assert html.contains("<button type=\"button\"")
+}
+
+test "password inputs cannot preset value or mismatched autocomplete" {
+    assert validate(input("pw", "Password").with_text_prop("kind", "password").with_text_prop("value", "preset")) is .Err(_)
+    assert validate(input("pw", "Password").with_text_prop("kind", "password").with_text_prop("value", "")) is .Ok(_)
+    assert validate(input("a", "A").with_text_prop("autocomplete", "current-password")) is .Err(_)
+    assert validate(input("a", "A").with_text_prop("kind", "email").with_text_prop("autocomplete", "new-password")) is .Err(_)
+    assert validate(input("pw", "Password").with_text_prop("kind", "password").with_text_prop("autocomplete", "email")) is .Err(_)
+    assert validate(input("pw", "Password").with_text_prop("kind", "password").with_text_prop("autocomplete", "one-time-code")) is .Err(_)
+    assert validate(input("pw", "Password").with_text_prop("kind", "password").with_text_prop("autocomplete", "current-password")) is .Ok(_)
+    assert validate(input("code", "Code").with_text_prop("autocomplete", "one-time-code")) is .Ok(_)
+    assert validate(input("email", "Email").with_text_prop("kind", "email").with_text_prop("autocomplete", "email")) is .Ok(_)
+    assert validate(input("bday", "Birthday").with_text_prop("kind", "date").with_text_prop("autocomplete", "bday")) is .Ok(_)
+    assert validate(input("bday", "Birthday").with_text_prop("kind", "email").with_text_prop("autocomplete", "bday")) is .Err(_)
+}
+
+test "audit: to_json keeps non-ascii text intact" {
+    let json = to_json(text_node("café 😀 <b> & \"quoted\""))
+    assert json.contains("café 😀")
+    assert json.contains("\\u003cb\\u003e")
+    assert json.contains("\\u0026")
+    // Round-trips through the spec parser.
+    assert render_json(json) is .Ok(_)
+    let json2 = to_json(text_node("line\u{2028}sep é"))
+    assert json2.contains("\\u2028")
+    assert json2.contains("é")
+}
+
+test "audit: lone high surrogate does not eat the next escape" {
+    // \uD800 followed by a non-low escape: U+FFFD, then 'A' survives.
+    let html = json_html("{\"component\":\"text\",\"text\":\"x\\ud800\\u0041y\"}")
+    assert html.contains("x\u{fffd}Ay")
+    // A real pair still decodes to the astral character.
+    let html2 = json_html("{\"component\":\"text\",\"text\":\"\\ud83d\\ude00\"}")
+    assert html2.contains("😀")
+    // Lone low surrogate and a high surrogate at end of string.
+    let html3 = json_html("{\"component\":\"text\",\"text\":\"a\\udc00b\\ud800\"}")
+    assert html3.contains("a\u{fffd}b\u{fffd}")
+}
+
+test "audit: url query fragment and double-encoded extensions" {
+    assert validate(link("x", "https://example.com?next=/a")) is .Ok(_)
+    assert validate(link("x", "https://example.com#frag")) is .Ok(_)
+    assert validate(link("x", "https://example.com:8443?x=1#y")) is .Ok(_)
+    assert validate(image("/a.png?format=svg#x", "x")) is .Ok(_)
+    for src in ["/x%252esvg", "/x%252esvg%253f.png", "/x.svg%3f.png",
+                "/x.svg%23.png", "https://cdn.example.com/x%252esvg"] {
+        assert validate(image(src, "x")) is .Err(_)
+    }
+    assert validate(link("x", "/x%252esvg")) is .Err(_)
+}

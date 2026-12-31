@@ -14,11 +14,28 @@ are validation errors, and an invalid tree renders nothing at all.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-genui@v0.1.0 --name bloodstack_genui
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_genui", source: .Path { path: "../bloodstack-genui" }, caps: [] }
 ```
 
-Or vendor the package and add it as a path dependency in `package.blood`.
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-genui` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-genui"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-genui/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
 
 ## Quick start
 
@@ -79,7 +96,13 @@ characters inside strings are rejected. Input is capped at
 `parse_spec(json)` returns the typed `Node` tree after validation;
 `render_json(json)` parses, validates, and renders in one step.
 `to_json(node)` serializes a tree back to the same format, so specs
-round-trip.
+round-trip; its output escapes `<`, `>`, `&`, `'`, and U+2028/U+2029
+as `\uXXXX`, so it is safe to embed in an HTML page or a
+`<script type="application/json">` block (`</script>` in text cannot
+break out). Trees beyond the default limits are truncated with an
+empty-stack placeholder instead of recursing without bound;
+`to_json_with(node, limits)` validates first and returns the errors
+instead.
 
 ## Components and props
 
@@ -99,7 +122,7 @@ round-trip.
 | `list_item` | `id`, `text` | any (nested lists work) |
 | `divider` | `id` | none |
 | `form` | `id`, `action`*, `method` (`get,post`) | any, but no nested `form` |
-| `input` | `id`, `name`*, `label`*, `kind` (`text,email,password,number,tel,url,search,date`), `placeholder`, `value`, `required`, `disabled` | none |
+| `input` | `id`, `name`*, `label`*, `kind` (`text,email,password,number,tel,url,search,date`), `placeholder`, `value`, `required`, `disabled`, `autocomplete` (allowlisted tokens such as `email`, `current-password`, `one-time-code`) | none |
 | `textarea` | `id`, `name`*, `label`*, `placeholder`, `value`, `rows` (1–50), `required`, `disabled` | none |
 | `select` | `id`, `name`*, `label`*, `required`, `disabled` | `option` only, at least one |
 | `option` | `label`*, `value`*, `selected` | none |
@@ -124,27 +147,92 @@ tree without rendering; `render(node)` validates first and returns
 the errors instead of partial markup.
 
 - **Components**: only the twenty names above. `script`, `iframe`,
-  `div`, and everything else are rejected.
+  `div`, `svg`, `math`, `foreignObject`, `annotation-xml`, and
+  everything else are rejected, at any depth and in any letter case.
 - **Props**: only the listed names per component. Handler props
-  (`onclick`, `onerror`, …), `style`, `class`, and raw-markup props
-  (`html`, `innerHTML`) are not on any list, so they are rejected.
-- **URLs** (`href`, `src`): `http`/`https` with a plain host,
-  same-site relative references (`/path`, `./a`, `../a`, `#frag`,
-  `page.html`), plus `mailto:`/`tel:` for links and base64
+  (`onclick`, `onerror`, …), `style`, `class`, `srcset`, `sizes`,
+  `formaction`, and raw-markup props (`html`, `innerHTML`) are not on
+  any list, so they are rejected. An image has a single `src` URL and
+  never a candidate list; a comma inside that URL is part of the one
+  URL (CDN transform URLs keep working), and a whitespace descriptor
+  (`a.png 1x`) is rejected with the rest of URL whitespace.
+- **URLs** (`href`, `src`): `http`/`https` with a public host (a
+  dotted name with an alphabetic TLD, or a public dotted-quad IPv4
+  literal; optional numeric port 1–65535), same-site relative
+  references (`/path`, `./a`, `../a`, `#frag`, `page.html`), plus
+  plain `mailto:`/`tel:` for links and strict base64
   `data:image/png|jpeg|gif|webp` for images. Every other scheme —
   `javascript:`, `vbscript:`, `data:text/html`, `file:` — is
   rejected, along with protocol-relative `//host` references,
   whitespace or control-character smuggling, quotes, angle brackets,
-  backslashes, entity references (`&#…;`), and credentials embedded
-  in the authority (`https://user@host/`).
+  backslashes, entity references (`&#…;`), credentials embedded in
+  the authority (`https://user@host/`), and loopback/private/
+  link-local/CGNAT/reserved IP literals, `localhost`, intranet
+  suffixes (`.local`, `.internal`), single-label intranet names, and
+  non-canonical numeric hosts (`2130706433`, `127.1`, `0177.0.0.1`)
+  that browsers reinterpret as loopback — a spec must not make the
+  viewer's browser fetch intranet or cloud-metadata addresses.
+  `mailto:` is one plain address with no header parameters
+  (`?subject=`, `&bcc=`), so a spec cannot pre-fill a message.
+  Images are raster only: a `src` whose path names an `svg`, `svgz`,
+  `xml`, `xhtml`, `html`, `htm`, or `mhtml` document (including
+  percent-encoded and double-extension forms such as `/x%2esvg` or
+  `/x.svg.png`) is rejected, matching the data-URI policy — document
+  script runs if the viewer opens the image directly, even though
+  `<img>` would not run it. A link `href` to an `svg`/`svgz` document
+  is rejected for the same reason; ordinary page links stay allowed.
+  Extension checks look at the path only, never the host, query, or
+  fragment.
 - **Actions**: `button` and `form` carry a dotted lowercase action
   name (`save`, `cart.checkout`) rendered as `data-action`, never as
-  code or a URL. Your client code decides what an action does.
+  code or a URL. At most eight segments; `constructor`/`prototype`
+  segments are rejected anywhere, and past the first segment so are
+  `apply`/`call`/`bind`/`caller`/`callee`/`arguments`, so a name
+  cannot step onto a function object's machinery (`save.call`). Your
+  client code decides what an action does: dispatch through an
+  explicit allowlist or `Map` with own-property lookup, never by
+  walking a host object path or building a URL from the name — a
+  well-formed name such as `admin.delete` is still only a name until
+  your table gives it meaning.
 - **Identifiers**: `id` and field `name` must match
-  `[A-Za-z][A-Za-z0-9_-]*`.
+  `[A-Za-z][A-Za-z0-9_-]*`, ids must be unique across the tree, and
+  field names that would clobber the form element in the browser are
+  rejected: the form API (`submit`, `action`, `method`, `elements`,
+  `requestSubmit`, …), the element/node API a host reads back
+  (`dataset`, `style`, `classList`, `innerHTML`, `textContent`,
+  `children`, `formAction`, …), and control-API names (`labels`,
+  `validity`, `options`, `files`, …). Common field names (`name`,
+  `id`, `title`, `type`, `value`) stay allowed, so read fields
+  through `FormData` or `form.elements`, never `form.<field>`. Ids
+  are checked for uniqueness inside the tree only; they are not
+  checked against ids or globals already on the host page.
+- **Forms**: the rendered `<form>` has no `action` attribute and
+  buttons render `type="button"`; `formaction`-family props and
+  submit/image/hidden input kinds do not exist in the spec. Your
+  client must intercept submit (`preventDefault`) and dispatch
+  `data-action` itself — without that handler a native submit (for
+  example Enter in a single-field form) posts to the current page
+  URL. A password input must not preset `value`, and an
+  `autocomplete` token must match the input `kind`
+  (`current-password` only on a password field, `one-time-code` only
+  on text/number/tel, and so on), so a spec cannot ask the browser
+  or a password manager to fill a credential into a field it can
+  read back.
+- **Text**: C0/C1 control characters (other than tab/newline) and
+  bidi/format controls (U+202A–U+202E, U+2066–U+2069, …) are
+  rejected in every text prop, so labels cannot be spoofed by
+  reordering. A password input inside a `get` form is rejected, so a
+  native submit cannot put the credential in the URL.
 - **Escaping**: text and attribute output escape `& < > " '`
-  (`escape_html` is public). External links also get
-  `target="_blank" rel="noopener noreferrer"`.
+  (`escape_html` is public and also replaces control/bidi characters
+  with U+FFFD). External links get
+  `target="_blank" rel="noopener noreferrer"`, other `http(s)` links
+  get `rel="noreferrer"`, and images get
+  `referrerpolicy="no-referrer"`, so a spec-chosen host does not
+  learn the embedding page URL. Validation errors escape and
+  truncate attacker-chosen component/prop names they echo, and error
+  lists are capped, so errors are safe to embed and hostile specs
+  cannot amplify into unbounded error output.
 - **Structure**: leaf components take no children, `list` takes only
   `list_item`, `select` takes only `option`, `option` and
   `list_item` belong only inside their parents, and forms do not
@@ -155,7 +243,11 @@ the errors instead of partial markup.
 `default_limits()` caps a tree at depth 32, 1,000 nodes, 200 children
 per node, and 10,000 bytes per text prop. Pass your own `Limits` to
 `validate_with`, `render_with`, or `parse_spec_with` to tighten or
-loosen those bounds.
+loosen those bounds, up to hard ceilings no `Limits` can exceed:
+depth 512, 100,000 nodes, 10,000 children per node, and 1,000,000
+bytes per text prop. JSON parsing also caps the total number of JSON
+values in proportion to `max_nodes`, and conversion stops at the node
+cap instead of building the whole hostile tree first.
 
 ## Rendering
 

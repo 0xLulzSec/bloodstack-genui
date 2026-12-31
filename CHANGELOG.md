@@ -5,6 +5,96 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Security
+
+- Audit fix: `to_json`/`json_escape` no longer panics on non-ASCII
+  text (verbatim runs instead of per-byte slicing); a lone high
+  surrogate in a JSON spec no longer consumes the following
+  `\uXXXX` escape; document-extension URL checks decode repeatedly
+  so double-encoded `.svg`/`?`/`#` forms are rejected, while
+  `https://host?query` and `https://host#frag` stay accepted.
+
+- `to_json` output is now safe to embed in HTML / `<script
+  type="application/json">`: `<`, `>`, `&`, `'`, DEL, and
+  U+2028/U+2029 are `\uXXXX`-escaped, so `</script>` in text cannot
+  break out. `to_json` caps depth/nodes at the default limits
+  (empty-stack placeholder beyond them); new `to_json_with` validates
+  first and returns errors instead.
+- URL policy: loopback/private/link-local/CGNAT/reserved IP literals,
+  `localhost`, `.local`/`.internal` and single-label intranet hosts,
+  and non-canonical numeric hosts (`2130706433`, `127.1`,
+  `0177.0.0.1`) are rejected, so a spec cannot make the viewer's
+  browser fetch intranet or cloud-metadata addresses. Hosts must be
+  dotted names with an alphabetic TLD or public dotted quads; ports
+  must be numeric 1–65535 (single colon). `https://host?query` and
+  `https://host#frag` are now accepted. `mailto:` is one plain
+  address (no `?subject=`/`&bcc=` headers, no percent-encoding);
+  `tel:` needs at least 3 digits and a leading `+` only; data-image
+  payloads must be well-formed base64 (length, padding position).
+- Duplicate `id`s are rejected; form-control names that clobber the
+  form element (`submit`, `action`, `method`, `elements`,
+  `requestSubmit`, `constructor`, …) and action segments
+  `constructor`/`prototype` are rejected.
+- C0/C1 control and bidi/format characters are rejected in text
+  props (label spoofing); `escape_html` replaces them with U+FFFD.
+  A password input inside a `get` form is rejected.
+- Validation errors escape/truncate echoed component/prop/key names
+  and are capped (unknown-prop, child-type, and total error caps);
+  JSON parsing caps total values and node conversion stops at the
+  node cap, so hostile specs cannot amplify into unbounded errors or
+  allocation. Caller `Limits` are clamped to hard ceilings (depth
+  512, 100,000 nodes, 10,000 children, 1,000,000-byte text).
+- `http(s)` links render `rel="noreferrer"` (external links keep
+  `target="_blank" rel="noopener noreferrer"`) and images render
+  `referrerpolicy="no-referrer"`.
+- Images are raster only by URL as well as by data URI: an image
+  `src` path naming an `svg`/`svgz`/`xml`/`xhtml`/`html`/`htm`/
+  `mhtml` document (percent-encoded and double-extension forms
+  included) and a link `href` to an `svg`/`svgz` document are
+  rejected, so a spec cannot route the viewer to a script-bearing
+  document through an image or a link. SVG/MathML component names
+  (`svg`, `math`, `foreignObject`, `annotation-xml`, …), `style`
+  props on every component, image `srcset`/`sizes`, and
+  `formaction`-family props were already rejected by the allowlists
+  and are now pinned by named negative tests.
+- Action names are capped at eight segments, and past the first
+  segment `apply`/`call`/`bind`/`caller`/`callee`/`arguments` are
+  rejected alongside `constructor`/`prototype`, so a name cannot
+  traverse onto a function object's machinery (`save.call`).
+- The form-clobbering field-name list now also covers the
+  element/node and control APIs a host reads back (`dataset`,
+  `style`, `classList`, `innerHTML`, `textContent`, `children`,
+  `formAction`, `labels`, `validity`, `options`, `files`, …).
+- A password input must not preset `value`, and an `autocomplete`
+  token must match the input `kind` (`current-password` only on a
+  password field, `one-time-code` only on text/number/tel, …).
+
+### Added
+
+- `input` gains an allowlisted `autocomplete` prop (`email`,
+  `username`, `current-password`, `new-password`, `one-time-code`,
+  …), rendered as the `autocomplete` attribute.
+- `to_json_with(node, limits)`.
+
+### Changed (breaking)
+
+- Specs that were previously accepted are now rejected if they use
+  private/loopback/intranet or single-label hosts, non-canonical
+  numeric hosts, bad ports, `mailto:` header parameters, short or
+  malformed `tel:`/`data:` URLs, duplicate ids, form-clobbering
+  field names, `constructor`/`prototype` action segments, control or
+  bidi characters in text, or a password input in a `get` form.
+  Also rejected now: image sources and link targets naming
+  script-bearing documents (`.svg` and friends, above), action names
+  over eight segments or with function-machinery segments past the
+  first (`coupon.apply` must be renamed, e.g. `coupon.redeem`; a
+  leading `call.start` stays legal), the expanded clobbering
+  field names, a preset password `value`, and `autocomplete` tokens
+  that do not match the input `kind`.
+  Rendered HTML for links/images gains `rel`/`referrerpolicy`
+  attributes, and `to_json` escapes `<>&'` and truncates trees
+  beyond the default limits.
+
 - Library shape for registry listing (bloodbank): removed `entry` from the
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned

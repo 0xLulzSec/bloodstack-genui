@@ -45,6 +45,18 @@ pub fn default_limits() -> Limits {
     Limits { max_depth: 32, max_nodes: 1000, max_children: 200, max_text_len: 10000 }
 }
 
+// Hard ceilings no caller-supplied Limits can exceed. Without them a
+// loosened limit would let validation/rendering/serialization recurse
+// or allocate without bound on a hostile tree.
+fn effective_limits(limits: Limits) -> Limits {
+    Limits {
+        max_depth: if limits.max_depth > 512 { 512 } else { limits.max_depth },
+        max_nodes: if limits.max_nodes > 100000 { 100000 } else { limits.max_nodes },
+        max_children: if limits.max_children > 10000 { 10000 } else { limits.max_children },
+        max_text_len: if limits.max_text_len > 1000000 { 1000000 } else { limits.max_text_len },
+    }
+}
+
 // ---------- builders ----------
 
 pub fn node(component: str) -> Node {
@@ -163,7 +175,7 @@ pub fn allowed_props(component: str) -> Vec<str> {
         "list_item" => "id,text",
         "divider" => "id",
         "form" => "id,action,method",
-        "input" => "id,name,label,kind,placeholder,value,required,disabled",
+        "input" => "id,name,label,kind,placeholder,value,required,disabled,autocomplete",
         "textarea" => "id,name,label,placeholder,value,rows,required,disabled",
         "select" => "id,name,label,required,disabled",
         "option" => "label,value,selected",
@@ -229,10 +241,29 @@ fn is_ident(s: str) -> bool {
 }
 
 // Dotted lowercase action names: "save", "cart.checkout", "item-2.open".
+// At most eight segments: an action is a name in the host's dispatch
+// table, not a path to walk arbitrarily deep into host objects.
 fn is_action(s: str) -> bool {
     if s.is_empty() || s.len() > 128 { return false }
-    for part in s.split(".") {
+    let parts = s.split(".")
+    if parts.len() > 8 { return false }
+    let index: u64 = 0
+    for part in parts {
         if part.is_empty() { return false }
+        // Dispatch tables in client code are often plain objects; these
+        // segments must never be reachable as an action name.
+        if part == "constructor" || part == "prototype" { return false }
+        // Past the first segment, a name must not step onto a function
+        // object's own machinery: "save.call" / "save.apply" /
+        // "save.bind" would resolve through Function.prototype if the
+        // host walks its table by path, and caller/callee/arguments
+        // are poison-pill accessors. A leading "call.start" stays
+        // legal; it names a namespace, not a function property.
+        if index > 0 && (part == "apply" || part == "call" || part == "bind" ||
+            part == "caller" || part == "callee" || part == "arguments") {
+            return false
+        }
+        index = index + 1
         let first = part.byte(0)
         if !(first >= 97 && first <= 122) { return false }
         let i: u64 = 1
@@ -255,6 +286,123 @@ fn one_of(value: str, options: Vec<str>) -> bool {
 fn words(csv: str) -> Vec<str> { csv.split(",") }
 
 // ---------- URL policy ----------
+
+// A public host name or public dotted-quad IPv4 literal. Loopback,
+// private, link-local, CGNAT, multicast, and reserved addresses,
+// localhost and intranet suffixes, single-label (intranet) names, and
+// non-canonical numeric forms (2130706433, 127.1, 0177.0.0.1) that
+// browsers reinterpret as loopback are all rejected: an untrusted spec
+// must not make the viewer's browser fetch intranet or cloud-metadata
+// addresses. Input must already be ASCII-lowercased.
+fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host == "localhost" || host.ends_with(".localhost") ||
+        host.ends_with(".local") || host.ends_with(".internal") ||
+        host.ends_with(".home.arpa") {
+        return false
+    }
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    let numeric = true
+    let i: u64 = 0
+    loop {
+        if i >= host.len() { break }
+        let b = host.byte(i)
+        if !(is_digit(b) || b == 46) { numeric = false }
+        i = i + 1
+    }
+    if numeric {
+        if labels.len() != 4 { return false }
+        let octets = Vec.new<u64>()
+        for label in labels {
+            if label.is_empty() || label.len() > 3 { return false }
+            if label.len() > 1 && label.byte(0) == 48 { return false }
+            let value: u64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= label.len() { break }
+                value = value * 10 + (label.byte(j) - 48).to_u64()
+                j = j + 1
+            }
+            if value > 255 { return false }
+            octets.push(value)
+        }
+        let a = octets[0]
+        let b = octets[1]
+        if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+        if a == 169 && b == 254 { return false }
+        if a == 172 && b >= 16 && b <= 31 { return false }
+        if a == 192 && b == 168 { return false }
+        if a == 100 && b >= 64 && b <= 127 { return false }
+        if a == 198 && (b == 18 || b == 19) { return false }
+        if a == 192 && b == 0 && octets[2] == 0 { return false }
+        if a == 192 && b == 0 && octets[2] == 2 { return false }
+        if a == 198 && b == 51 && octets[2] == 100 { return false }
+        if a == 203 && b == 0 && octets[2] == 113 { return false }
+        return true
+    }
+    let idx: u64 = 0
+    loop {
+        if idx >= labels.len() { break }
+        let label = labels[idx].clone()
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.byte(0) == 45 || label.byte(label.len() - 1) == 45 { return false }
+        let j: u64 = 0
+        loop {
+            if j >= label.len() { break }
+            let c = label.byte(j)
+            if !(is_alpha(c) || is_digit(c) || c == 45) { return false }
+            j = j + 1
+        }
+        if idx == labels.len() - 1 {
+            // The final label must be an alphabetic TLD, which also
+            // rejects hex/octal numeric host forms.
+            if label.len() < 2 { return false }
+            let k: u64 = 0
+            loop {
+                if k >= label.len() { break }
+                if !is_alpha(label.byte(k)) { return false }
+                k = k + 1
+            }
+        }
+        idx = idx + 1
+    }
+    true
+}
+
+// host or host:port with a single numeric port in 1..65535. Bracketed
+// IPv6 literals are rejected (the colon count check), as before.
+fn valid_authority(authority: str) -> bool {
+    if authority.is_empty() { return false }
+    let lower = ascii_lower(authority)
+    let colons: u64 = 0
+    let colon_at: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= lower.len() { break }
+        if lower.byte(i) == 58 {
+            colons = colons + 1
+            colon_at = i
+        }
+        i = i + 1
+    }
+    if colons > 1 { return false }
+    if colons == 0 { return valid_host(lower) }
+    let host = lower[0..colon_at].clone()
+    let port = lower[colon_at + 1..lower.len()].clone()
+    if port.is_empty() || port.len() > 5 { return false }
+    let value: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= port.len() { break }
+        let c = port.byte(j)
+        if !is_digit(c) { return false }
+        value = value * 10 + (c - 48).to_u64()
+        j = j + 1
+    }
+    if value < 1 || value > 65535 { return false }
+    valid_host(host)
+}
 
 // Only http/https, mailto/tel (links), same-site relative references,
 // and (for images) base64 raster data URIs pass. Every other scheme,
@@ -297,33 +445,59 @@ fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
     if scheme == "https" || scheme == "http" {
         if !rest.starts_with("//") || rest.len() <= 2 { return false }
         let authority = rest[2..rest.len()].clone()
-        let end = match (try authority.find("/")) { .Ok(v) => v, .Err(_) => authority.len() }
-        let host = authority[0..end].clone()
-        if host.is_empty() || host.contains("@") { return false }
-        let j: u64 = 0
-        loop {
-            if j >= host.len() { break }
-            let b = host.byte(j)
-            if !(is_alpha(b) || is_digit(b) || b == 46 || b == 45 || b == 58) {
-                return false
+        // The authority ends at the first '/', '?', or '#'.
+        let end = authority.len()
+        for sep in ["/", "?", "#"] {
+            let at_sep = match (try authority.find(sep)) {
+                .Ok(v) => v,
+                .Err(_) => authority.len(),
             }
-            j = j + 1
+            if at_sep < end { end = at_sep }
         }
-        return true
+        let hostport = authority[0..end].clone()
+        if hostport.contains("@") { return false }
+        return valid_authority(hostport)
     }
     if allow_contact && scheme == "mailto" {
-        return rest.contains("@") && rest.len() >= 3
+        // One plain address only: no header parameters (?subject=,
+        // &bcc=), percent-encoding, or multiple addresses, so a spec
+        // cannot pre-fill a message in the viewer's mail client.
+        if rest.contains("?") || rest.contains("&") || rest.contains(";") ||
+            rest.contains("%") || rest.contains("#") {
+            return false
+        }
+        let parts = rest.split("@")
+        if parts.len() != 2 { return false }
+        let local = parts[0].clone()
+        if local.is_empty() || local.len() > 64 { return false }
+        if local.byte(0) == 46 || local.byte(local.len() - 1) == 46 { return false }
+        if local.contains("..") { return false }
+        let j: u64 = 0
+        loop {
+            if j >= local.len() { break }
+            let b = local.byte(j)
+            let ok = is_alpha(b) || is_digit(b) || b == 46 || b == 95 ||
+                b == 45 || b == 43
+            if !ok { return false }
+            j = j + 1
+        }
+        return valid_host(ascii_lower(parts[1]))
     }
     if allow_contact && scheme == "tel" {
         if rest.is_empty() { return false }
+        let digits: u64 = 0
         let j: u64 = 0
         loop {
             if j >= rest.len() { break }
             let b = rest.byte(j)
-            if !(is_digit(b) || b == 43 || b == 45 || b == 46) { return false }
+            if is_digit(b) { digits = digits + 1 }
+            else if b == 43 && j == 0 {}
+            else if b == 45 || b == 46 {
+                if j == 0 || j == rest.len() - 1 { return false }
+            } else { return false }
             j = j + 1
         }
-        return true
+        return digits >= 3
     }
     if allow_data_image && scheme == "data" {
         let low_rest = ascii_lower(rest)
@@ -331,16 +505,23 @@ fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
                      "image/webp;base64,"] {
             if low_rest.starts_with(mime) {
                 let payload = rest[mime.len()..rest.len()].clone()
-                if payload.is_empty() { return false }
+                if payload.is_empty() || payload.len() % 4 != 0 { return false }
+                let padding: u64 = 0
                 let j: u64 = 0
                 loop {
                     if j >= payload.len() { break }
                     let b = payload.byte(j)
-                    let ok = is_alpha(b) || is_digit(b) || b == 43 || b == 47 || b == 61
-                    if !ok { return false }
+                    if b == 61 {
+                        padding = padding + 1
+                        if padding > 2 { return false }
+                    } else {
+                        if padding > 0 { return false }
+                        let ok = is_alpha(b) || is_digit(b) || b == 43 || b == 47
+                        if !ok { return false }
+                    }
                     j = j + 1
                 }
-                return true
+                return padding < payload.len()
             }
         }
         return false
@@ -348,7 +529,149 @@ fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
     false
 }
 
+// The path portion of a URL we emit, or "" for contact/data URLs and
+// fragment/query-only references. The authority is excluded, so a host
+// such as example.svg.com cannot false-positive the extension check.
+fn url_path(url: str) -> str {
+    let lower = ascii_lower(url)
+    let start: u64 = 0
+    if lower.starts_with("https://") { start = 8 }
+    else if lower.starts_with("http://") { start = 7 }
+    if start > 0 {
+        let i = start
+        loop {
+            if i >= url.len() { return "".clone() }
+            let b = url.byte(i)
+            if b == 47 { break }
+            if b == 63 || b == 35 { return "".clone() }
+            i = i + 1
+        }
+        start = i
+    } else {
+        // A colon before any '/', '?', or '#' is a non-http scheme
+        // (mailto:, tel:, data:): it has no path to check.
+        let i: u64 = 0
+        loop {
+            if i >= url.len() { break }
+            let b = url.byte(i)
+            if b == 58 { return "".clone() }
+            if b == 47 || b == 63 || b == 35 { break }
+            i = i + 1
+        }
+    }
+    let end = url.len()
+    let j = start
+    loop {
+        if j >= url.len() { break }
+        let b = url.byte(j)
+        if b == 63 || b == 35 { end = j; break }
+        j = j + 1
+    }
+    url[start..end].clone()
+}
+
+fn hex_digit_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+// Lowercase with %XX sequences decoded, so "/x%2esvg" and "/x.%73vg"
+// are seen as the ".svg" path a server or browser may resolve.
+fn decoded_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 37 && i + 2 < s.len() {
+            let hi = hex_digit_value(s.byte(i + 1))
+            let lo = hex_digit_value(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let v = hi.to_u64() * 16 + lo.to_u64()
+                if v >= 65 && v <= 90 { buf.push_byte((v + 32).to_u8()) }
+                else { buf.push_byte(v.to_u8()) }
+                i = i + 3
+                continue
+            }
+        }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? ascii_lower(s)
+}
+
+// True when any dot-extension token in the URL path is in the list:
+// "/x.svg", "/x.svg.png", and "/dir.html/file" all count, because
+// content negotiation and path-info handling can serve the document
+// type an earlier extension names. Query and fragment never count.
+fn url_path_has_extension(url: str, extensions: str) -> bool {
+    // Decode repeatedly (bounded): a double-encoded "/x%252esvg"
+    // or "/x%252esvg%253f.png" is ".svg" to any hop that decodes
+    // twice, and the '?'/'#' it hides must not end the path early
+    // on the first pass either.
+    let path = decoded_lower(decoded_lower(decoded_lower(url_path(url))))
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        if path.byte(i) == 46 {
+            let j = i + 1
+            loop {
+                if j >= path.len() { break }
+                let b = path.byte(j)
+                if !((b >= 97 && b <= 122) || is_digit(b)) { break }
+                j = j + 1
+            }
+            if j > i + 1 && one_of(path[i + 1..j], words(extensions)) {
+                return true
+            }
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+    false
+}
+
 // ---------- escaping ----------
+
+// Length in bytes of a bidi/format control sequence at i, or 0:
+// U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069. These
+// reorder or hide displayed text and are a label-spoofing vector.
+fn bidi_seq_len(s: str, i: u64) -> u64 {
+    if i + 1 < s.len() && s.byte(i) == 216 && s.byte(i + 1) == 156 { return 2 }
+    if i + 2 >= s.len() { return 0 }
+    if s.byte(i) != 226 { return 0 }
+    if s.byte(i + 1) == 128 {
+        let c = s.byte(i + 2)
+        if c == 142 || c == 143 || (c >= 170 && c <= 174) { return 3 }
+    }
+    if s.byte(i + 1) == 129 {
+        let c = s.byte(i + 2)
+        if c >= 166 && c <= 169 { return 3 }
+    }
+    0
+}
+
+// C0 controls other than tab/newline/CR, DEL, C1 controls, and bidi
+// controls have no place in spec text: they break out of logs and
+// terminals and spoof labels even when HTML-escaped.
+fn has_unsafe_text(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { return true }
+        if b == 194 && i + 1 < s.len() {
+            let c = s.byte(i + 1)
+            if c >= 128 && c <= 159 { return true }
+        }
+        if bidi_seq_len(s, i) > 0 { return true }
+        i = i + 1
+    }
+    false
+}
 
 pub fn escape_html(s: str) -> str {
     let out = "".clone()
@@ -357,21 +680,48 @@ pub fn escape_html(s: str) -> str {
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        let rep = if b == 38 { "&amp;" }
-            else if b == 60 { "&lt;" }
-            else if b == 62 { "&gt;" }
-            else if b == 34 { "&quot;" }
-            else if b == 39 { "&#39;" }
-            else { "" }
+        let rep = "".clone()
+        let skip: u64 = 1
+        if b == 38 { rep = "&amp;".clone() }
+        else if b == 60 { rep = "&lt;".clone() }
+        else if b == 62 { rep = "&gt;".clone() }
+        else if b == 34 { rep = "&quot;".clone() }
+        else if b == 39 { rep = "&#39;".clone() }
+        else if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            rep = "\u{fffd}".clone()
+        } else if b == 194 && i + 1 < s.len() &&
+            s.byte(i + 1) >= 128 && s.byte(i + 1) <= 159 {
+            rep = "\u{fffd}".clone()
+            skip = 2
+        } else if bidi_seq_len(s, i) > 0 {
+            rep = "\u{fffd}".clone()
+            skip = bidi_seq_len(s, i)
+        }
         if !rep.is_empty() {
             out.push(s[start..i])
             out.push(rep)
-            start = i + 1
+            i = i + skip
+            start = i
+            continue
         }
         i = i + 1
     }
     out.push(s[start..s.len()])
     out
+}
+
+// An attacker-chosen name echoed into an error message: truncated and
+// escaped, so errors are safe to embed in a page or log as-is.
+fn echo_name(s: str) -> str {
+    if s.len() <= 64 { return escape_html(s) }
+    let cut: u64 = 64
+    loop {
+        if cut == 0 { break }
+        let b = s.byte(cut)
+        if b < 128 || b >= 192 { break }
+        cut = cut - 1
+    }
+    "${escape_html(s[0..cut])}..."
 }
 
 // ---------- validation ----------
@@ -413,6 +763,9 @@ fn check_text(mut errors: Vec<str>, path: str, n: Node, name: str,
             }
             if s.len() > limits.max_text_len {
                 errors.push("${path}: '${name}' is longer than ${limits.max_text_len} bytes")
+            }
+            if has_unsafe_text(s) {
+                errors.push("${path}: '${name}' contains control or bidi characters")
             }
         },
         .Some(_) => errors.push("${path}: '${name}' must be a string"),
@@ -472,6 +825,28 @@ fn check_ident(mut errors: Vec<str>, path: str, n: Node, name: str, required: bo
     }
 }
 
+// Form-control names become properties of the form element in the
+// browser; these names would clobber the form's own API (the classic
+// form.submit / form.action DOM-clobbering vector). The list covers
+// the form API, the element/node API a host runtime reads back
+// (dataset carries data-action dispatch, style/classList/innerHTML/
+// textContent/children are how hosts inspect the rendered form), and
+// control-API names. Common field names such as "name", "id",
+// "title", "type", and "value" stay allowed; hosts must read fields
+// through FormData or form.elements, never form.<field>.
+fn check_field_name(mut errors: Vec<str>, path: str, n: Node) {
+    check_ident(mut errors, path, n, "name", true)
+    match n.props.lookup("name") {
+        .Some(.Text(s)) => {
+            let reserved = "action,method,submit,reset,elements,length,target,enctype,noValidate,acceptCharset,autocomplete,requestSubmit,checkValidity,reportValidity,constructor,prototype,dataset,style,classList,className,innerHTML,outerHTML,textContent,children,childNodes,parentNode,parentElement,attributes,form,labels,validity,willValidate,validationMessage,nodeName,tagName,localName,namespaceURI,nodeType,ownerDocument,baseURI,isConnected,previousSibling,nextSibling,firstChild,lastChild,offsetParent,nonce,slot,part,ariaLabel,contentEditable,tabIndex,accessKey,autocapitalize,inputMode,enterKeyHint,shadowRoot,assignedSlot,formAction,formMethod,formTarget,formEnctype,formNoValidate,autofocus,inert,popover,hidden,scrollTop,scrollLeft,clientWidth,clientHeight,offsetWidth,offsetHeight,defaultValue,defaultChecked,indeterminate,selectionStart,selectionEnd,selectedIndex,options,files,htmlFor,control,computedStyleMap,attributeStyleMap"
+            if one_of(s, words(reserved)) {
+                errors.push("${path}: 'name' must not be '${s}' (it would clobber the form element)")
+            }
+        },
+        _ => {},
+    }
+}
+
 fn check_action(mut errors: Vec<str>, path: str, n: Node) {
     match n.props.lookup("action") {
         .None => errors.push("${path}: '${n.component}' needs an 'action' prop"),
@@ -491,6 +866,19 @@ fn check_url(mut errors: Vec<str>, path: str, n: Node, name: str,
         .Some(.Text(s)) => {
             if !valid_url(s, allow_contact, allow_data_image) {
                 errors.push("${path}: '${name}' is not an allowed URL")
+            } else if n.component == "image" &&
+                url_path_has_extension(s, "svg,svgz,xml,xhtml,html,htm,mhtml") {
+                // An image is raster only, as the data-URI policy
+                // already requires: an SVG/XML/HTML document can carry
+                // script, and it runs if the viewer opens the image
+                // directly even though <img> itself would not run it.
+                errors.push("${path}: 'src' must not point at an svg, xml, or html document")
+            } else if n.component == "link" &&
+                url_path_has_extension(s, "svg,svgz") {
+                // Navigating to an SVG document runs its script in
+                // that document's origin; a spec must not send the
+                // viewer there. Ordinary page links stay allowed.
+                errors.push("${path}: 'href' must not point at an svg document")
             }
         },
         .Some(_) => errors.push("${path}: '${name}' must be a string"),
@@ -499,11 +887,20 @@ fn check_url(mut errors: Vec<str>, path: str, n: Node, name: str,
 
 fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
     let allowed = allowed_props(n.component)
-    n.props.for_each({ name, _value =>
+    let prop_names = Vec.new<str>()
+    n.props.for_each({ name, _value => prop_names.push(name.clone()) })
+    let unknown: u64 = 0
+    for name in prop_names {
         if !one_of(name, allowed) {
-            errors.push("${path}: prop '${name}' is not allowed on '${n.component}'")
+            unknown = unknown + 1
+            if unknown <= 20 {
+                errors.push("${path}: prop '${echo_name(name)}' is not allowed on '${n.component}'")
+            }
         }
-    })
+    }
+    if unknown > 20 {
+        errors.push("${path}: and ${unknown - 20} more disallowed props on '${n.component}'")
+    }
     if has_prop(n, "id") { check_ident(mut errors, path, n, "id", false) }
     match n.component {
         "stack" => {
@@ -561,16 +958,55 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
             check_enum(mut errors, path, n, "method", "get,post")
         },
         "input" => {
-            check_ident(mut errors, path, n, "name", true)
+            check_field_name(mut errors, path, n)
             check_text(mut errors, path, n, "label", true, false, limits)
             check_enum(mut errors, path, n, "kind", "text,email,password,number,tel,url,search,date")
             check_text(mut errors, path, n, "placeholder", false, true, limits)
             check_text(mut errors, path, n, "value", false, true, limits)
             check_bool(mut errors, path, n, "required")
             check_bool(mut errors, path, n, "disabled")
+            check_enum(mut errors, path, n, "autocomplete", "off,on,name,given-name,family-name,email,username,current-password,new-password,one-time-code,tel,url,street-address,postal-code,country,country-name,organization,title,bday")
+            let kind = if has_prop(n, "kind") { prop_text(n, "kind") } else { "text".clone() }
+            // A preset password value would be shipped in the HTML;
+            // a spec never has a legitimate password to prefill.
+            if kind == "password" && has_prop(n, "value") &&
+                !prop_text(n, "value").is_empty() {
+                errors.push("${path}: a password input must not preset 'value'")
+            }
+            // The autocomplete token must match the field kind, so a
+            // spec cannot ask the browser or a password manager to
+            // fill a credential or one-time code into a plain field
+            // it can read back, or label a password field as email.
+            if has_prop(n, "autocomplete") {
+                let token = prop_text(n, "autocomplete")
+                let matches_kind = true
+                if token == "current-password" || token == "new-password" {
+                    if kind != "password" { matches_kind = false }
+                } else if kind == "password" {
+                    if token != "off" && token != "on" { matches_kind = false }
+                } else if token == "one-time-code" {
+                    if kind != "text" && kind != "number" && kind != "tel" {
+                        matches_kind = false
+                    }
+                } else if token == "email" || token == "username" {
+                    if kind != "text" && kind != "email" { matches_kind = false }
+                } else if token == "tel" {
+                    if kind != "text" && kind != "tel" { matches_kind = false }
+                } else if token == "url" {
+                    if kind != "text" && kind != "url" { matches_kind = false }
+                } else if token == "bday" {
+                    if kind != "text" && kind != "date" { matches_kind = false }
+                } else if token == "off" || token == "on" {
+                } else if kind != "text" {
+                    matches_kind = false
+                }
+                if !matches_kind {
+                    errors.push("${path}: 'autocomplete' does not match the input 'kind'")
+                }
+            }
         },
         "textarea" => {
-            check_ident(mut errors, path, n, "name", true)
+            check_field_name(mut errors, path, n)
             check_text(mut errors, path, n, "label", true, false, limits)
             check_text(mut errors, path, n, "placeholder", false, true, limits)
             check_text(mut errors, path, n, "value", false, true, limits)
@@ -579,7 +1015,7 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
             check_bool(mut errors, path, n, "disabled")
         },
         "select" => {
-            check_ident(mut errors, path, n, "name", true)
+            check_field_name(mut errors, path, n)
             check_text(mut errors, path, n, "label", true, false, limits)
             check_bool(mut errors, path, n, "required")
             check_bool(mut errors, path, n, "disabled")
@@ -590,7 +1026,7 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
             check_bool(mut errors, path, n, "selected")
         },
         "checkbox" => {
-            check_ident(mut errors, path, n, "name", true)
+            check_field_name(mut errors, path, n)
             check_text(mut errors, path, n, "label", true, false, limits)
             check_bool(mut errors, path, n, "checked")
             check_bool(mut errors, path, n, "disabled")
@@ -608,8 +1044,9 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
     }
 }
 
-fn validate_node(mut errors: Vec<str>, mut count: u64, path: str, n: Node,
-                 depth: u64, in_form: bool, limits: Limits) {
+fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
+                 path: str, n: Node, depth: u64, in_form: bool,
+                 in_get_form: bool, limits: Limits) {
     count = count + 1
     if count > limits.max_nodes {
         if count == limits.max_nodes + 1 {
@@ -621,38 +1058,56 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, path: str, n: Node,
         errors.push("${path}: tree is deeper than ${limits.max_depth} levels")
         return
     }
+    if errors.len() >= 200 { return }
     if !is_component(n.component) {
-        errors.push("${path}: component '${n.component}' is not allowed")
+        errors.push("${path}: component '${echo_name(n.component)}' is not allowed")
         return
     }
     validate_props(mut errors, path, n, limits)
+    // Duplicate ids make getElementById/label targeting ambiguous and
+    // let one part of a spec shadow another; ids must be unique.
+    match n.props.lookup("id") {
+        .Some(.Text(id)) => {
+            if is_ident(id) {
+                if ids.contains(id) {
+                    errors.push("${path}: duplicate id '${echo_name(id)}'")
+                } else {
+                    ids.push(id.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    // A password field in a GET form would put the credential in the
+    // URL (history, logs, referrers) on a native submit.
+    if n.component == "input" && prop_text(n, "kind") == "password" && in_get_form {
+        errors.push("${path}: a password input must not be inside a 'get' form")
+    }
     if n.children.len() > limits.max_children {
         errors.push("${path}: '${n.component}' has more than ${limits.max_children} children")
     }
     if is_leaf(n.component) && !n.children.is_empty() {
         errors.push("${path}: '${n.component}' does not take children")
     }
-    if n.component == "list" {
-        let i: u64 = 0
-        loop {
-            if i >= n.children.len() { break }
-            if n.children[i].component != "list_item" {
-                errors.push("${path}.children[${i}]: 'list' children must be 'list_item'")
-            }
-            i = i + 1
-        }
-    }
-    if n.component == "select" {
-        if n.children.is_empty() {
+    if n.component == "list" || n.component == "select" {
+        if n.component == "select" && n.children.is_empty() {
             errors.push("${path}: 'select' needs at least one 'option' child")
         }
+        let want = if n.component == "list" { "list_item" } else { "option" }
+        let mismatches: u64 = 0
         let i: u64 = 0
         loop {
-            if i >= n.children.len() { break }
-            if n.children[i].component != "option" {
-                errors.push("${path}.children[${i}]: 'select' children must be 'option'")
+            if i >= n.children.len() || i >= limits.max_children { break }
+            if n.children[i].component != want {
+                mismatches = mismatches + 1
+                if mismatches <= 20 {
+                    errors.push("${path}.children[${i}]: '${n.component}' children must be '${want}'")
+                }
             }
             i = i + 1
+        }
+        if mismatches > 20 {
+            errors.push("${path}: and ${mismatches - 20} more '${n.component}' children that are not '${want}'")
         }
     }
     if n.component == "option" {
@@ -664,26 +1119,41 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, path: str, n: Node,
         errors.push("${path}: 'form' must not be nested inside another 'form'")
     }
     let child_in_form = in_form || n.component == "form"
+    let child_in_get_form = in_get_form ||
+        (n.component == "form" && prop_text(n, "method") == "get")
+    let parent_errors: u64 = 0
     let i: u64 = 0
     loop {
         if i >= n.children.len() { break }
+        if count > limits.max_nodes || errors.len() >= 200 { break }
         let child = n.children[i].clone()
         if child.component == "option" && n.component != "select" {
-            errors.push("${path}.children[${i}]: 'option' belongs inside 'select'")
+            parent_errors = parent_errors + 1
+            if parent_errors <= 20 {
+                errors.push("${path}.children[${i}]: 'option' belongs inside 'select'")
+            }
         }
         if child.component == "list_item" && n.component != "list" {
-            errors.push("${path}.children[${i}]: 'list_item' belongs inside 'list'")
+            parent_errors = parent_errors + 1
+            if parent_errors <= 20 {
+                errors.push("${path}.children[${i}]: 'list_item' belongs inside 'list'")
+            }
         }
-        validate_node(mut errors, mut count, "${path}.children[${i}]", child,
-                      depth + 1, child_in_form, limits)
+        validate_node(mut errors, mut count, mut ids, "${path}.children[${i}]",
+                      child, depth + 1, child_in_form, child_in_get_form, limits)
         i = i + 1
+    }
+    if parent_errors > 20 {
+        errors.push("${path}: and ${parent_errors - 20} more misplaced children")
     }
 }
 
 pub fn validate_with(n: Node, limits: Limits) -> Result<(), Vec<str>> {
     let errors = Vec.new<str>()
     let count: u64 = 0
-    validate_node(mut errors, mut count, "root", n, 1, false, limits)
+    let ids = Vec.new<str>()
+    validate_node(mut errors, mut count, mut ids, "root", n, 1, false, false,
+                  effective_limits(limits))
     if errors.is_empty() { .Ok(()) } else { .Err(errors) }
 }
 
@@ -770,15 +1240,20 @@ fn render_node(n: Node) -> str {
             out.push("<button type=\"button\"${class_attr(n, variant)}${id_attr(n)} data-action=\"${escape_html(prop_text(n, "action"))}\"${bool_attr(n, "disabled")}>${escape_html(prop_text(n, "label"))}</button>")
         },
         "link" => {
+            let href_lower = ascii_lower(prop_text(n, "href"))
             let ext = if prop_bool(n, "external") {
                 " target=\"_blank\" rel=\"noopener noreferrer\""
+            } else if href_lower.starts_with("https://") ||
+                href_lower.starts_with("http://") {
+                // Do not leak the embedding page URL to a spec-chosen host.
+                " rel=\"noreferrer\"".clone()
             } else { "".clone() }
             out.push("<a${class_attr(n, "")}${id_attr(n)} href=\"${escape_html(prop_text(n, "href"))}\"${ext}>${escape_html(prop_text(n, "label"))}</a>")
         },
         "image" => {
             let width = if has_prop(n, "width") { " width=\"${prop_int(n, "width", 0)}\"" } else { "".clone() }
             let height = if has_prop(n, "height") { " height=\"${prop_int(n, "height", 0)}\"" } else { "".clone() }
-            out.push("<img${class_attr(n, "")}${id_attr(n)} src=\"${escape_html(prop_text(n, "src"))}\" alt=\"${escape_html(prop_text(n, "alt"))}\"${width}${height}>")
+            out.push("<img${class_attr(n, "")}${id_attr(n)} src=\"${escape_html(prop_text(n, "src"))}\" alt=\"${escape_html(prop_text(n, "alt"))}\"${width}${height} referrerpolicy=\"no-referrer\">")
         },
         "list" => {
             let tag = if prop_bool(n, "ordered") { "ol" } else { "ul" }
@@ -806,7 +1281,10 @@ fn render_node(n: Node) -> str {
             let value = if has_prop(n, "value") {
                 " value=\"${escape_html(prop_text(n, "value"))}\""
             } else { "".clone() }
-            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<input${id_attr(n)} type=\"${escape_html(kind)}\" name=\"${escape_html(prop_text(n, "name"))}\"${placeholder}${value}${bool_attr(n, "required")}${bool_attr(n, "disabled")}></label>")
+            let autocomplete = if has_prop(n, "autocomplete") {
+                " autocomplete=\"${escape_html(prop_text(n, "autocomplete"))}\""
+            } else { "".clone() }
+            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<input${id_attr(n)} type=\"${escape_html(kind)}\" name=\"${escape_html(prop_text(n, "name"))}\"${placeholder}${value}${autocomplete}${bool_attr(n, "required")}${bool_attr(n, "disabled")}></label>")
         },
         "textarea" => {
             let placeholder = if has_prop(n, "placeholder") {
@@ -862,6 +1340,8 @@ enum JVal {
 struct Parser {
     src: str
     pos: u64
+    values: u64
+    max_values: u64
 }
 
 fn p_peek(p: Parser) -> u8 {
@@ -920,6 +1400,22 @@ fn p_hex4(mut p: Parser) -> Result<u64, str> {
     .Ok(value)
 }
 
+// Value of the 4 hex digits at `at`, or -1 when they are not all
+// hex digits (or run past the end). Lookahead only: consumes nothing.
+fn peek_hex4(src: str, at: u64) -> i64 {
+    if at + 4 > src.len() { return -1 }
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let digit = hex_value(src.byte(at + i))
+        if digit < 0 { return -1 }
+        value = value * 16 + digit
+        i = i + 1
+    }
+    value
+}
+
 fn p_string(mut p: Parser) -> Result<str, str> {
     if p_peek(p) != 34 { return .Err("expected string at ${p.pos}") }
     p.pos = p.pos + 1
@@ -950,17 +1446,20 @@ fn p_string(mut p: Parser) -> Result<str, str> {
                 if first is .Err(msg) { return .Err(msg.clone()) }
                 let code = match first { .Ok(v) => v, .Err(_) => 0 }
                 if code >= 55296 && code <= 56319 &&
-                    p.pos + 1 < p.src.len() &&
-                    p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                    p.pos + 5 < p.src.len() &&
+                    p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 &&
+                    peek_hex4(p.src, p.pos + 2) >= 56320 &&
+                    peek_hex4(p.src, p.pos + 2) <= 57343 {
+                    // A following escape is consumed only when it is
+                    // really the low half of the pair. Consuming a
+                    // non-low escape (\\uD800\\u0041) used to eat
+                    // the next character along with the lone high
+                    // surrogate; now it is parsed normally next.
                     p.pos = p.pos + 2
                     let second = p_hex4(mut p)
                     if second is .Err(msg) { return .Err(msg.clone()) }
                     let low = match second { .Ok(v) => v, .Err(_) => 0 }
-                    if low >= 56320 && low <= 57343 {
-                        push_utf8(mut buf, 65536 + (code - 55296) * 1024 + (low - 56320))
-                    } else {
-                        push_utf8(mut buf, 65533)
-                    }
+                    push_utf8(mut buf, 65536 + (code - 55296) * 1024 + (low - 56320))
                 } else if code >= 55296 && code <= 57343 {
                     push_utf8(mut buf, 65533)
                 } else {
@@ -1030,6 +1529,10 @@ fn p_number(mut p: Parser) -> Result<JVal, str> {
 
 fn p_value(mut p: Parser, depth: u64) -> Result<JVal, str> {
     if depth > 64 { return .Err("spec JSON is nested too deeply".clone()) }
+    p.values = p.values + 1
+    if p.values > p.max_values {
+        return .Err("spec JSON has too many values".clone())
+    }
     p_skip_ws(mut p)
     let b = p_peek(p)
     if b == 123 {
@@ -1102,7 +1605,16 @@ fn p_value(mut p: Parser, depth: u64) -> Result<JVal, str> {
     .Err("unexpected character at ${p.pos}")
 }
 
-fn jval_to_node(mut errors: Vec<str>, path: str, value: JVal) -> Node {
+fn jval_to_node(mut errors: Vec<str>, mut count: u64, path: str, value: JVal,
+                limits: Limits) -> Node {
+    count = count + 1
+    if count > limits.max_nodes {
+        if count == limits.max_nodes + 1 {
+            errors.push("${path}: tree has more than ${limits.max_nodes} nodes")
+        }
+        return node("stack")
+    }
+    if errors.len() >= 100 { return node("stack") }
     let entries = match value {
         .Obj(e) => e,
         _ => {
@@ -1114,10 +1626,16 @@ fn jval_to_node(mut errors: Vec<str>, path: str, value: JVal) -> Node {
     let props = Map.new<str, PropValue>()
     let children = Vec.new<Node>()
     let seen = Vec.new<str>()
+    let entry_index: u64 = 0
     for entry in entries {
+        entry_index = entry_index + 1
+        if entry_index > 16 {
+            errors.push("${path}: a node has too many keys")
+            break
+        }
         let key = entry.0.clone()
         if one_of(key, seen) {
-            errors.push("${path}: duplicate key '${key}'")
+            errors.push("${path}: duplicate key '${echo_name(key)}'")
             continue
         }
         seen.push(key.clone())
@@ -1141,17 +1659,23 @@ fn jval_to_node(mut errors: Vec<str>, path: str, value: JVal) -> Node {
         } else if key == "props" {
             match entry.1 {
                 .Obj(prop_entries) => {
+                    let prop_index: u64 = 0
                     for prop in prop_entries {
+                        prop_index = prop_index + 1
+                        if prop_index > 64 {
+                            errors.push("${path}: a node has too many props")
+                            break
+                        }
                         let name = prop.0.clone()
                         if props.contains(name) {
-                            errors.push("${path}: duplicate prop '${name}'")
+                            errors.push("${path}: duplicate prop '${echo_name(name)}'")
                             continue
                         }
                         match prop.1 {
                             .Text(s) => props.insert(name, .Text(s.clone())),
                             .Bool(v) => props.insert(name, .Bool(v)),
                             .Int(v) => props.insert(name, .Int(v)),
-                            _ => errors.push("${path}: prop '${name}' must be a string, boolean, or integer"),
+                            _ => errors.push("${path}: prop '${echo_name(name)}' must be a string, boolean, or integer"),
                         }
                     }
                 },
@@ -1163,15 +1687,16 @@ fn jval_to_node(mut errors: Vec<str>, path: str, value: JVal) -> Node {
                     let i: u64 = 0
                     loop {
                         if i >= items.len() { break }
-                        children.push(jval_to_node(mut errors,
-                            "${path}.children[${i}]", items[i].clone()))
+                        if count > limits.max_nodes || errors.len() >= 100 { break }
+                        children.push(jval_to_node(mut errors, mut count,
+                            "${path}.children[${i}]", items[i].clone(), limits))
                         i = i + 1
                     }
                 },
                 _ => errors.push("${path}: 'children' must be a JSON array"),
             }
         } else {
-            errors.push("${path}: key '${key}' is not allowed in a node")
+            errors.push("${path}: key '${echo_name(key)}' is not allowed in a node")
         }
     }
     if component.is_empty() {
@@ -1192,7 +1717,12 @@ pub fn parse_spec_with(json: str, limits: Limits) -> Result<Node, Vec<str>> {
         errors.push("spec JSON is longer than 1000000 bytes")
         return .Err(errors)
     }
-    let p = Parser { src: json.clone(), pos: 0 }
+    let limits = effective_limits(limits)
+    // A valid node needs at most ~12 JSON values (object, component,
+    // props object, up to 8 prop values, children array); 16 per node
+    // bounds parser allocation well before the byte cap does.
+    let p = Parser { src: json.clone(), pos: 0, values: 0,
+                     max_values: limits.max_nodes * 16 + 1024 }
     let parsed = p_value(mut p, 0)
     if parsed is .Err(msg) {
         errors.push(msg.clone())
@@ -1204,7 +1734,8 @@ pub fn parse_spec_with(json: str, limits: Limits) -> Result<Node, Vec<str>> {
         return .Err(errors)
     }
     let value = match parsed { .Ok(v) => v, .Err(_) => JVal.Null }
-    let tree = jval_to_node(mut errors, "root", value)
+    let node_count: u64 = 0
+    let tree = jval_to_node(mut errors, mut node_count, "root", value, limits)
     if !errors.is_empty() { return .Err(errors) }
     match validate_with(tree, limits) {
         .Ok(_) => .Ok(tree),
@@ -1222,41 +1753,104 @@ pub fn render_json(json: str) -> Result<str, Vec<str>> {
 
 // ---------- JSON serialization ----------
 
+// Escapes for JSON that is safe to embed in an HTML page (including a
+// <script type="application/json"> block): <, >, &, and ' become
+// \uXXXX so "</script>" in text can never break out, and the JS line
+// separators U+2028/U+2029 are escaped too.
 fn json_escape(s: str) -> str {
     let out = "".clone()
     let i: u64 = 0
+    // Start of the current verbatim run. Ordinary bytes (including
+    // every byte of a multi-byte UTF-8 sequence) accumulate in the
+    // run and are copied as one slice at the next escape; slicing
+    // s[i..i + 1] per byte panics inside a non-ASCII character.
+    let start: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 34 { out.push("\\\"") }
-        else if b == 92 { out.push("\\\\") }
-        else if b == 10 { out.push("\\n") }
-        else if b == 13 { out.push("\\r") }
-        else if b == 9 { out.push("\\t") }
-        else if b < 32 {
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128 &&
+            (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            out.push(s[start..i])
+            if s.byte(i + 2) == 168 { out.push("\\u2028") }
+            else { out.push("\\u2029") }
+            i = i + 3
+            start = i
+            continue
+        }
+        let rep = "".clone()
+        if b == 34 { rep = "\\\"".clone() }
+        else if b == 92 { rep = "\\\\".clone() }
+        else if b == 60 { rep = "\\u003c".clone() }
+        else if b == 62 { rep = "\\u003e".clone() }
+        else if b == 38 { rep = "\\u0026".clone() }
+        else if b == 39 { rep = "\\u0027".clone() }
+        else if b == 10 { rep = "\\n".clone() }
+        else if b == 13 { rep = "\\r".clone() }
+        else if b == 9 { rep = "\\t".clone() }
+        else if b < 32 || b == 127 {
             let hex = "0123456789abcdef"
             let hi = (b / 16).to_u64()
             let lo = (b % 16).to_u64()
-            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
-        } else {
-            out.push(s[i..i + 1])
+            rep = "\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}"
+        }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            i = i + 1
+            start = i
+            continue
         }
         i = i + 1
     }
+    out.push(s[start..s.len()])
     out
 }
 
-pub fn to_json(n: Node) -> str {
+fn to_json_inner(n: Node, depth: u64, mut count: u64, limits: Limits) -> str {
+    count = count + 1
+    if depth > limits.max_depth || count > limits.max_nodes {
+        // Beyond the caps, serialize an empty placeholder instead of
+        // recursing or allocating without bound. Use to_json_with to
+        // get an error instead of a placeholder.
+        return "{\"component\":\"stack\",\"props\":{},\"children\":[]}".clone()
+    }
     let props = Vec.new<str>()
     n.props.for_each({ name, value =>
-        let rendered = match value {
-            .Text(s) => "\"${json_escape(s)}\"",
-            .Bool(v) => if v { "true".clone() } else { "false".clone() },
-            .Int(v) => "${v}",
+        // A valid node has at most 8 props; cap serialization of an
+        // unvalidated tree with a hostile prop map.
+        if props.len() < 64 {
+            let rendered = match value {
+                .Text(s) => "\"${json_escape(s)}\"",
+                .Bool(v) => if v { "true".clone() } else { "false".clone() },
+                .Int(v) => "${v}",
+            }
+            props.push("\"${json_escape(name)}\":${rendered}")
         }
-        props.push("\"${json_escape(name)}\":${rendered}")
     })
     let children = Vec.new<str>()
-    for child in n.children { children.push(to_json(child)) }
+    for child in n.children {
+        if count > limits.max_nodes { break }
+        children.push(to_json_inner(child, depth + 1, mut count, limits))
+    }
     "{\"component\":\"${json_escape(n.component)}\",\"props\":{${std.text.join(props, ",")}},\"children\":[${std.text.join(children, ",")}]}"
+}
+
+// Serialize a tree to the JSON spec format. Output is safe to embed
+// in HTML (see json_escape). Trees beyond the default limits are
+// truncated with an empty-stack placeholder; to_json_with validates
+// first and reports errors instead.
+pub fn to_json(n: Node) -> str {
+    let count: u64 = 0
+    to_json_inner(n, 1, mut count, default_limits())
+}
+
+pub fn to_json_with(n: Node, limits: Limits) -> Result<str, Vec<str>> {
+    let limits = effective_limits(limits)
+    match validate_with(n, limits) {
+        .Ok(_) => {
+            let count: u64 = 0
+            .Ok(to_json_inner(n, 1, mut count, limits))
+        },
+        .Err(errors) => .Err(errors),
+    }
 }
