@@ -1,0 +1,1262 @@
+namespace bloodstack_genui
+
+// bloodstack-genui: a declarative generative-UI spec in pure Blood.
+//
+// A UI is a typed tree of Nodes. Every component name and every prop
+// name is checked against an allowlist before anything renders, prop
+// values are type- and range-checked, URLs pass a scheme allowlist,
+// and all text and attribute output is escaped. There is no way to
+// express arbitrary HTML, inline style, or script in a spec: unknown
+// components, unknown props (including event-handler and raw-HTML
+// prop names), and unsafe URLs are validation errors, not output.
+//
+// Specs can be built with the typed builder helpers below or parsed
+// from JSON with parse_spec / render_json, which is the shape a model
+// or another service would emit:
+//
+//   {"component":"stack","props":{"gap":"md"},"children":[
+//     {"component":"heading","props":{"level":1,"text":"Hello"}},
+//     {"component":"button","props":{"label":"Save","action":"save"}}]}
+
+pub enum PropValue {
+    Text(str)
+    Bool(bool)
+    Int(i64)
+}
+
+pub fn text_prop(s: str) -> PropValue { .Text(s.clone()) }
+pub fn bool_prop(b: bool) -> PropValue { .Bool(b) }
+pub fn int_prop(n: i64) -> PropValue { .Int(n) }
+
+pub struct Node {
+    pub component: str
+    pub props: Map<str, PropValue>
+    pub children: Vec<Node>
+}
+
+pub struct Limits {
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_children: u64
+    pub max_text_len: u64
+}
+
+pub fn default_limits() -> Limits {
+    Limits { max_depth: 32, max_nodes: 1000, max_children: 200, max_text_len: 10000 }
+}
+
+// ---------- builders ----------
+
+pub fn node(component: str) -> Node {
+    Node { component: component.clone(), props: Map.new<str, PropValue>(), children: Vec.new<Node>() }
+}
+
+pub fn Node.with_text_prop(n: Node, name: str, value: str) -> Node {
+    let out = n.clone()
+    out.props.insert(name.clone(), .Text(value.clone()))
+    out
+}
+
+pub fn Node.with_bool_prop(n: Node, name: str, value: bool) -> Node {
+    let out = n.clone()
+    out.props.insert(name.clone(), .Bool(value))
+    out
+}
+
+pub fn Node.with_int_prop(n: Node, name: str, value: i64) -> Node {
+    let out = n.clone()
+    out.props.insert(name.clone(), .Int(value))
+    out
+}
+
+pub fn Node.with_child(n: Node, child: Node) -> Node {
+    let out = n.clone()
+    out.children.push(child.clone())
+    out
+}
+
+pub fn Node.with_children(n: Node, children: Vec<Node>) -> Node {
+    let out = n.clone()
+    for child in children { out.children.push(child.clone()) }
+    out
+}
+
+pub fn stack(children: Vec<Node>) -> Node { node("stack").with_children(children) }
+pub fn row(children: Vec<Node>) -> Node { node("row").with_children(children) }
+pub fn section(children: Vec<Node>) -> Node { node("section").with_children(children) }
+pub fn card(title: str, children: Vec<Node>) -> Node {
+    node("card").with_text_prop("title", title).with_children(children)
+}
+pub fn heading(level: i64, text: str) -> Node {
+    node("heading").with_int_prop("level", level).with_text_prop("text", text)
+}
+pub fn text_node(text: str) -> Node { node("text").with_text_prop("text", text) }
+pub fn badge(text: str) -> Node { node("badge").with_text_prop("text", text) }
+pub fn button(label: str, action: str) -> Node {
+    node("button").with_text_prop("label", label).with_text_prop("action", action)
+}
+pub fn link(label: str, href: str) -> Node {
+    node("link").with_text_prop("label", label).with_text_prop("href", href)
+}
+pub fn image(src: str, alt: str) -> Node {
+    node("image").with_text_prop("src", src).with_text_prop("alt", alt)
+}
+pub fn list(items: Vec<Node>) -> Node { node("list").with_children(items) }
+pub fn list_item(text: str) -> Node { node("list_item").with_text_prop("text", text) }
+pub fn divider() -> Node { node("divider") }
+pub fn form(action: str, children: Vec<Node>) -> Node {
+    node("form").with_text_prop("action", action).with_children(children)
+}
+pub fn input(name: str, label: str) -> Node {
+    node("input").with_text_prop("name", name).with_text_prop("label", label)
+}
+pub fn textarea(name: str, label: str) -> Node {
+    node("textarea").with_text_prop("name", name).with_text_prop("label", label)
+}
+pub fn select(name: str, label: str, options: Vec<Node>) -> Node {
+    node("select").with_text_prop("name", name).with_text_prop("label", label).with_children(options)
+}
+pub fn option(label: str, value: str) -> Node {
+    node("option").with_text_prop("label", label).with_text_prop("value", value)
+}
+pub fn checkbox(name: str, label: str) -> Node {
+    node("checkbox").with_text_prop("name", name).with_text_prop("label", label)
+}
+pub fn progress(label: str, value: i64, max: i64) -> Node {
+    node("progress").with_text_prop("label", label)
+        .with_int_prop("value", value).with_int_prop("max", max)
+}
+
+// ---------- component catalog (the allowlist) ----------
+
+pub fn components() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["stack", "row", "section", "card", "heading", "text", "badge",
+                 "button", "link", "image", "list", "list_item", "divider",
+                 "form", "input", "textarea", "select", "option", "checkbox",
+                 "progress"] {
+        out.push(name.clone())
+    }
+    out
+}
+
+pub fn is_component(name: str) -> bool {
+    for c in components() { if c == name { return true } }
+    false
+}
+
+// Prop names each component accepts. Anything else is rejected,
+// which is what keeps handler, style, and raw-markup props out.
+pub fn allowed_props(component: str) -> Vec<str> {
+    let csv = match component {
+        "stack" => "id,gap,align",
+        "row" => "id,gap,align,justify,wrap",
+        "section" => "id,aria_label",
+        "card" => "id,title,tone",
+        "heading" => "id,level,text,align",
+        "text" => "id,text,tone,size,weight",
+        "badge" => "id,text,tone",
+        "button" => "id,label,action,variant,disabled",
+        "link" => "id,label,href,external",
+        "image" => "id,src,alt,width,height",
+        "list" => "id,ordered",
+        "list_item" => "id,text",
+        "divider" => "id",
+        "form" => "id,action,method",
+        "input" => "id,name,label,kind,placeholder,value,required,disabled",
+        "textarea" => "id,name,label,placeholder,value,rows,required,disabled",
+        "select" => "id,name,label,required,disabled",
+        "option" => "label,value,selected",
+        "checkbox" => "id,name,label,checked,disabled",
+        "progress" => "id,label,value,max",
+        _ => "",
+    }
+    if csv.is_empty() { return Vec.new<str>() }
+    csv.split(",")
+}
+
+fn is_leaf(component: str) -> bool {
+    match component {
+        "heading" => true, "text" => true, "badge" => true, "button" => true,
+        "link" => true, "image" => true, "divider" => true, "input" => true,
+        "textarea" => true, "option" => true, "checkbox" => true,
+        "progress" => true,
+        _ => false,
+    }
+}
+
+// A JSON description of the allowlist, handy as model instructions:
+// it states exactly which components and props a spec may use.
+pub fn catalog_json() -> str {
+    let parts = Vec.new<str>()
+    for c in components() {
+        let props = Vec.new<str>()
+        for p in allowed_props(c) { props.push("\"${p}\"") }
+        parts.push("{\"component\":\"${c}\",\"props\":[${std.text.join(props, ",")}]}")
+    }
+    "{\"components\":[${std.text.join(parts, ",")}]}"
+}
+
+// ---------- small helpers ----------
+
+fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+// [A-Za-z][A-Za-z0-9_-]*
+fn is_ident(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    if !is_alpha(s.byte(0)) { return false }
+    let i: u64 = 1
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !(is_alpha(b) || is_digit(b) || b == 95 || b == 45) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Dotted lowercase action names: "save", "cart.checkout", "item-2.open".
+fn is_action(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for part in s.split(".") {
+        if part.is_empty() { return false }
+        let first = part.byte(0)
+        if !(first >= 97 && first <= 122) { return false }
+        let i: u64 = 1
+        loop {
+            if i >= part.len() { break }
+            let b = part.byte(i)
+            let ok = (b >= 97 && b <= 122) || is_digit(b) || b == 95 || b == 45
+            if !ok { return false }
+            i = i + 1
+        }
+    }
+    true
+}
+
+fn one_of(value: str, options: Vec<str>) -> bool {
+    for o in options { if o == value { return true } }
+    false
+}
+
+fn words(csv: str) -> Vec<str> { csv.split(",") }
+
+// ---------- URL policy ----------
+
+// Only http/https, mailto/tel (links), same-site relative references,
+// and (for images) base64 raster data URIs pass. Every other scheme,
+// whitespace/control smuggling, quotes, angle brackets, backslashes,
+// and protocol-relative references are rejected.
+fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
+    if url.is_empty() || url.len() > 4096 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= url.len() { break }
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 34 || b == 39 || b == 60 || b == 62 ||
+            b == 96 || b == 92 {
+            return false
+        }
+        i = i + 1
+    }
+    let lower = ascii_lower(url)
+    // Entity references have no place in a URL we emit; they are how
+    // encoded schemes try to slip past a scheme check.
+    if lower.contains("&#") { return false }
+    if lower.starts_with("#") || lower.starts_with("./") || lower.starts_with("../") {
+        return true
+    }
+    if lower.starts_with("/") {
+        return !lower.starts_with("//")
+    }
+    // Find a scheme: a colon before any '/', '?', or '#'.
+    let colon = try url.find(":")
+    let at = match colon { .Ok(v) => v, .Err(_) => url.len() }
+    let slash = match (try url.find("/")) { .Ok(v) => v, .Err(_) => url.len() }
+    let query = match (try url.find("?")) { .Ok(v) => v, .Err(_) => url.len() }
+    let frag = match (try url.find("#")) { .Ok(v) => v, .Err(_) => url.len() }
+    if at >= url.len() || slash < at || query < at || frag < at {
+        // No scheme: a relative reference such as "page.html" or "a/b.png".
+        return !lower.starts_with("//")
+    }
+    let scheme = lower[0..at].clone()
+    let rest = url[at + 1..url.len()].clone()
+    if scheme == "https" || scheme == "http" {
+        if !rest.starts_with("//") || rest.len() <= 2 { return false }
+        let authority = rest[2..rest.len()].clone()
+        let end = match (try authority.find("/")) { .Ok(v) => v, .Err(_) => authority.len() }
+        let host = authority[0..end].clone()
+        if host.is_empty() || host.contains("@") { return false }
+        let j: u64 = 0
+        loop {
+            if j >= host.len() { break }
+            let b = host.byte(j)
+            if !(is_alpha(b) || is_digit(b) || b == 46 || b == 45 || b == 58) {
+                return false
+            }
+            j = j + 1
+        }
+        return true
+    }
+    if allow_contact && scheme == "mailto" {
+        return rest.contains("@") && rest.len() >= 3
+    }
+    if allow_contact && scheme == "tel" {
+        if rest.is_empty() { return false }
+        let j: u64 = 0
+        loop {
+            if j >= rest.len() { break }
+            let b = rest.byte(j)
+            if !(is_digit(b) || b == 43 || b == 45 || b == 46) { return false }
+            j = j + 1
+        }
+        return true
+    }
+    if allow_data_image && scheme == "data" {
+        let low_rest = ascii_lower(rest)
+        for mime in ["image/png;base64,", "image/jpeg;base64,", "image/gif;base64,",
+                     "image/webp;base64,"] {
+            if low_rest.starts_with(mime) {
+                let payload = rest[mime.len()..rest.len()].clone()
+                if payload.is_empty() { return false }
+                let j: u64 = 0
+                loop {
+                    if j >= payload.len() { break }
+                    let b = payload.byte(j)
+                    let ok = is_alpha(b) || is_digit(b) || b == 43 || b == 47 || b == 61
+                    if !ok { return false }
+                    j = j + 1
+                }
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+// ---------- escaping ----------
+
+pub fn escape_html(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 38 { "&amp;" }
+            else if b == 60 { "&lt;" }
+            else if b == 62 { "&gt;" }
+            else if b == 34 { "&quot;" }
+            else if b == 39 { "&#39;" }
+            else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// ---------- validation ----------
+
+fn prop_text(n: Node, name: str) -> str {
+    match n.props.lookup(name) {
+        .Some(.Text(s)) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn prop_bool(n: Node, name: str) -> bool {
+    match n.props.lookup(name) {
+        .Some(.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+fn prop_int(n: Node, name: str, fallback: i64) -> i64 {
+    match n.props.lookup(name) {
+        .Some(.Int(v)) => v,
+        _ => fallback,
+    }
+}
+
+fn has_prop(n: Node, name: str) -> bool { n.props.contains(name) }
+
+fn check_text(mut errors: Vec<str>, path: str, n: Node, name: str,
+              required: bool, allow_empty: bool, limits: Limits) {
+    match n.props.lookup(name) {
+        .None => {
+            if required {
+                errors.push("${path}: '${n.component}' needs a '${name}' prop")
+            }
+        },
+        .Some(.Text(s)) => {
+            if !allow_empty && s.trim().is_empty() {
+                errors.push("${path}: '${name}' must not be empty")
+            }
+            if s.len() > limits.max_text_len {
+                errors.push("${path}: '${name}' is longer than ${limits.max_text_len} bytes")
+            }
+        },
+        .Some(_) => errors.push("${path}: '${name}' must be a string"),
+    }
+}
+
+fn check_bool(mut errors: Vec<str>, path: str, n: Node, name: str) {
+    match n.props.lookup(name) {
+        .None => {},
+        .Some(.Bool(_)) => {},
+        .Some(_) => errors.push("${path}: '${name}' must be a boolean"),
+    }
+}
+
+fn check_int_range(mut errors: Vec<str>, path: str, n: Node, name: str,
+                   required: bool, lo: i64, hi: i64) {
+    match n.props.lookup(name) {
+        .None => {
+            if required {
+                errors.push("${path}: '${n.component}' needs a '${name}' prop")
+            }
+        },
+        .Some(.Int(v)) => {
+            if v < lo || v > hi {
+                errors.push("${path}: '${name}' must be between ${lo} and ${hi}")
+            }
+        },
+        .Some(_) => errors.push("${path}: '${name}' must be an integer"),
+    }
+}
+
+fn check_enum(mut errors: Vec<str>, path: str, n: Node, name: str, options: str) {
+    match n.props.lookup(name) {
+        .None => {},
+        .Some(.Text(s)) => {
+            if !one_of(s, words(options)) {
+                errors.push("${path}: '${name}' must be one of ${options}")
+            }
+        },
+        .Some(_) => errors.push("${path}: '${name}' must be a string"),
+    }
+}
+
+fn check_ident(mut errors: Vec<str>, path: str, n: Node, name: str, required: bool) {
+    match n.props.lookup(name) {
+        .None => {
+            if required {
+                errors.push("${path}: '${n.component}' needs a '${name}' prop")
+            }
+        },
+        .Some(.Text(s)) => {
+            if !is_ident(s) {
+                errors.push("${path}: '${name}' must match [A-Za-z][A-Za-z0-9_-]*")
+            }
+        },
+        .Some(_) => errors.push("${path}: '${name}' must be a string"),
+    }
+}
+
+fn check_action(mut errors: Vec<str>, path: str, n: Node) {
+    match n.props.lookup("action") {
+        .None => errors.push("${path}: '${n.component}' needs an 'action' prop"),
+        .Some(.Text(s)) => {
+            if !is_action(s) {
+                errors.push("${path}: 'action' must be a dotted lowercase name such as 'cart.checkout'")
+            }
+        },
+        .Some(_) => errors.push("${path}: 'action' must be a string"),
+    }
+}
+
+fn check_url(mut errors: Vec<str>, path: str, n: Node, name: str,
+             allow_contact: bool, allow_data_image: bool) {
+    match n.props.lookup(name) {
+        .None => errors.push("${path}: '${n.component}' needs a '${name}' prop"),
+        .Some(.Text(s)) => {
+            if !valid_url(s, allow_contact, allow_data_image) {
+                errors.push("${path}: '${name}' is not an allowed URL")
+            }
+        },
+        .Some(_) => errors.push("${path}: '${name}' must be a string"),
+    }
+}
+
+fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
+    let allowed = allowed_props(n.component)
+    n.props.for_each({ name, _value =>
+        if !one_of(name, allowed) {
+            errors.push("${path}: prop '${name}' is not allowed on '${n.component}'")
+        }
+    })
+    if has_prop(n, "id") { check_ident(mut errors, path, n, "id", false) }
+    match n.component {
+        "stack" => {
+            check_enum(mut errors, path, n, "gap", "none,sm,md,lg")
+            check_enum(mut errors, path, n, "align", "start,center,end,stretch")
+        },
+        "row" => {
+            check_enum(mut errors, path, n, "gap", "none,sm,md,lg")
+            check_enum(mut errors, path, n, "align", "start,center,end,stretch")
+            check_enum(mut errors, path, n, "justify", "start,center,end,between")
+            check_bool(mut errors, path, n, "wrap")
+        },
+        "section" => check_text(mut errors, path, n, "aria_label", false, false, limits),
+        "card" => {
+            check_text(mut errors, path, n, "title", false, false, limits)
+            check_enum(mut errors, path, n, "tone", "neutral,primary,success,warning,danger,muted")
+        },
+        "heading" => {
+            check_int_range(mut errors, path, n, "level", false, 1, 6)
+            check_text(mut errors, path, n, "text", true, false, limits)
+            check_enum(mut errors, path, n, "align", "start,center,end")
+        },
+        "text" => {
+            check_text(mut errors, path, n, "text", true, false, limits)
+            check_enum(mut errors, path, n, "tone", "neutral,primary,success,warning,danger,muted")
+            check_enum(mut errors, path, n, "size", "sm,md,lg")
+            check_enum(mut errors, path, n, "weight", "normal,medium,bold")
+        },
+        "badge" => {
+            check_text(mut errors, path, n, "text", true, false, limits)
+            check_enum(mut errors, path, n, "tone", "neutral,primary,success,warning,danger,muted")
+        },
+        "button" => {
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_action(mut errors, path, n)
+            check_enum(mut errors, path, n, "variant", "primary,secondary,ghost,danger")
+            check_bool(mut errors, path, n, "disabled")
+        },
+        "link" => {
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_url(mut errors, path, n, "href", true, false)
+            check_bool(mut errors, path, n, "external")
+        },
+        "image" => {
+            check_url(mut errors, path, n, "src", false, true)
+            check_text(mut errors, path, n, "alt", true, true, limits)
+            check_int_range(mut errors, path, n, "width", false, 1, 4096)
+            check_int_range(mut errors, path, n, "height", false, 1, 4096)
+        },
+        "list" => check_bool(mut errors, path, n, "ordered"),
+        "list_item" => check_text(mut errors, path, n, "text", false, true, limits),
+        "divider" => {},
+        "form" => {
+            check_action(mut errors, path, n)
+            check_enum(mut errors, path, n, "method", "get,post")
+        },
+        "input" => {
+            check_ident(mut errors, path, n, "name", true)
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_enum(mut errors, path, n, "kind", "text,email,password,number,tel,url,search,date")
+            check_text(mut errors, path, n, "placeholder", false, true, limits)
+            check_text(mut errors, path, n, "value", false, true, limits)
+            check_bool(mut errors, path, n, "required")
+            check_bool(mut errors, path, n, "disabled")
+        },
+        "textarea" => {
+            check_ident(mut errors, path, n, "name", true)
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_text(mut errors, path, n, "placeholder", false, true, limits)
+            check_text(mut errors, path, n, "value", false, true, limits)
+            check_int_range(mut errors, path, n, "rows", false, 1, 50)
+            check_bool(mut errors, path, n, "required")
+            check_bool(mut errors, path, n, "disabled")
+        },
+        "select" => {
+            check_ident(mut errors, path, n, "name", true)
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_bool(mut errors, path, n, "required")
+            check_bool(mut errors, path, n, "disabled")
+        },
+        "option" => {
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_text(mut errors, path, n, "value", true, true, limits)
+            check_bool(mut errors, path, n, "selected")
+        },
+        "checkbox" => {
+            check_ident(mut errors, path, n, "name", true)
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_bool(mut errors, path, n, "checked")
+            check_bool(mut errors, path, n, "disabled")
+        },
+        "progress" => {
+            check_text(mut errors, path, n, "label", true, false, limits)
+            check_int_range(mut errors, path, n, "value", true, 0, 1000000)
+            check_int_range(mut errors, path, n, "max", true, 1, 1000000)
+            if has_prop(n, "value") && has_prop(n, "max") &&
+                prop_int(n, "value", 0) > prop_int(n, "max", 0) {
+                errors.push("${path}: 'value' must not exceed 'max'")
+            }
+        },
+        _ => {},
+    }
+}
+
+fn validate_node(mut errors: Vec<str>, mut count: u64, path: str, n: Node,
+                 depth: u64, in_form: bool, limits: Limits) {
+    count = count + 1
+    if count > limits.max_nodes {
+        if count == limits.max_nodes + 1 {
+            errors.push("${path}: tree has more than ${limits.max_nodes} nodes")
+        }
+        return
+    }
+    if depth > limits.max_depth {
+        errors.push("${path}: tree is deeper than ${limits.max_depth} levels")
+        return
+    }
+    if !is_component(n.component) {
+        errors.push("${path}: component '${n.component}' is not allowed")
+        return
+    }
+    validate_props(mut errors, path, n, limits)
+    if n.children.len() > limits.max_children {
+        errors.push("${path}: '${n.component}' has more than ${limits.max_children} children")
+    }
+    if is_leaf(n.component) && !n.children.is_empty() {
+        errors.push("${path}: '${n.component}' does not take children")
+    }
+    if n.component == "list" {
+        let i: u64 = 0
+        loop {
+            if i >= n.children.len() { break }
+            if n.children[i].component != "list_item" {
+                errors.push("${path}.children[${i}]: 'list' children must be 'list_item'")
+            }
+            i = i + 1
+        }
+    }
+    if n.component == "select" {
+        if n.children.is_empty() {
+            errors.push("${path}: 'select' needs at least one 'option' child")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= n.children.len() { break }
+            if n.children[i].component != "option" {
+                errors.push("${path}.children[${i}]: 'select' children must be 'option'")
+            }
+            i = i + 1
+        }
+    }
+    if n.component == "option" {
+        // Options only make sense inside a select; the parent check in
+        // validate_node for other containers is handled by callers via
+        // the child scan below.
+    }
+    if n.component == "form" && in_form {
+        errors.push("${path}: 'form' must not be nested inside another 'form'")
+    }
+    let child_in_form = in_form || n.component == "form"
+    let i: u64 = 0
+    loop {
+        if i >= n.children.len() { break }
+        let child = n.children[i].clone()
+        if child.component == "option" && n.component != "select" {
+            errors.push("${path}.children[${i}]: 'option' belongs inside 'select'")
+        }
+        if child.component == "list_item" && n.component != "list" {
+            errors.push("${path}.children[${i}]: 'list_item' belongs inside 'list'")
+        }
+        validate_node(mut errors, mut count, "${path}.children[${i}]", child,
+                      depth + 1, child_in_form, limits)
+        i = i + 1
+    }
+}
+
+pub fn validate_with(n: Node, limits: Limits) -> Result<(), Vec<str>> {
+    let errors = Vec.new<str>()
+    let count: u64 = 0
+    validate_node(mut errors, mut count, "root", n, 1, false, limits)
+    if errors.is_empty() { .Ok(()) } else { .Err(errors) }
+}
+
+pub fn validate(n: Node) -> Result<(), Vec<str>> {
+    validate_with(n, default_limits())
+}
+
+pub fn is_valid(n: Node) -> bool { validate(n) is .Ok(_) }
+
+// ---------- rendering ----------
+
+fn class_attr(n: Node, extra: str) -> str {
+    let cls = "genui genui-${n.component}"
+    let with_extra = if extra.is_empty() { cls } else { "${cls} ${extra}" }
+    " class=\"${escape_html(with_extra)}\""
+}
+
+fn id_attr(n: Node) -> str {
+    if has_prop(n, "id") { " id=\"${escape_html(prop_text(n, "id"))}\"" } else { "".clone() }
+}
+
+fn tone_class(n: Node) -> str {
+    if has_prop(n, "tone") { "genui-tone-${prop_text(n, "tone")}" } else { "".clone() }
+}
+
+fn bool_attr(n: Node, name: str) -> str {
+    if prop_bool(n, name) { " ${name}" } else { "".clone() }
+}
+
+fn render_children(mut out: str, n: Node) {
+    for child in n.children { out.push(render_node(child)) }
+}
+
+fn render_node(n: Node) -> str {
+    let out = "".clone()
+    match n.component {
+        "stack" => {
+            let gap = if has_prop(n, "gap") { "genui-gap-${prop_text(n, "gap")}" } else { "".clone() }
+            let align = if has_prop(n, "align") { "genui-align-${prop_text(n, "align")}" } else { "".clone() }
+            out.push("<div${class_attr(n, "${gap} ${align}".trim())}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</div>")
+        },
+        "row" => {
+            let gap = if has_prop(n, "gap") { "genui-gap-${prop_text(n, "gap")}" } else { "".clone() }
+            let align = if has_prop(n, "align") { "genui-align-${prop_text(n, "align")}" } else { "".clone() }
+            let justify = if has_prop(n, "justify") { "genui-justify-${prop_text(n, "justify")}" } else { "".clone() }
+            let wrap = if prop_bool(n, "wrap") { "genui-wrap" } else { "".clone() }
+            out.push("<div${class_attr(n, "${gap} ${align} ${justify} ${wrap}".trim())}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</div>")
+        },
+        "section" => {
+            let label = if has_prop(n, "aria_label") {
+                " aria-label=\"${escape_html(prop_text(n, "aria_label"))}\""
+            } else { "".clone() }
+            out.push("<section${class_attr(n, "")}${id_attr(n)}${label}>")
+            render_children(mut out, n)
+            out.push("</section>")
+        },
+        "card" => {
+            out.push("<article${class_attr(n, tone_class(n))}${id_attr(n)}>")
+            if has_prop(n, "title") {
+                out.push("<h3 class=\"genui-card-title\">${escape_html(prop_text(n, "title"))}</h3>")
+            }
+            render_children(mut out, n)
+            out.push("</article>")
+        },
+        "heading" => {
+            let level = prop_int(n, "level", 2)
+            let align = if has_prop(n, "align") { "genui-align-${prop_text(n, "align")}" } else { "".clone() }
+            out.push("<h${level}${class_attr(n, align)}${id_attr(n)}>${escape_html(prop_text(n, "text"))}</h${level}>")
+        },
+        "text" => {
+            let size = if has_prop(n, "size") { "genui-size-${prop_text(n, "size")}" } else { "".clone() }
+            let weight = if has_prop(n, "weight") { "genui-weight-${prop_text(n, "weight")}" } else { "".clone() }
+            out.push("<p${class_attr(n, "${tone_class(n)} ${size} ${weight}".trim())}${id_attr(n)}>${escape_html(prop_text(n, "text"))}</p>")
+        },
+        "badge" => {
+            out.push("<span${class_attr(n, tone_class(n))}${id_attr(n)}>${escape_html(prop_text(n, "text"))}</span>")
+        },
+        "button" => {
+            let variant = if has_prop(n, "variant") { "genui-variant-${prop_text(n, "variant")}" } else { "genui-variant-primary".clone() }
+            out.push("<button type=\"button\"${class_attr(n, variant)}${id_attr(n)} data-action=\"${escape_html(prop_text(n, "action"))}\"${bool_attr(n, "disabled")}>${escape_html(prop_text(n, "label"))}</button>")
+        },
+        "link" => {
+            let ext = if prop_bool(n, "external") {
+                " target=\"_blank\" rel=\"noopener noreferrer\""
+            } else { "".clone() }
+            out.push("<a${class_attr(n, "")}${id_attr(n)} href=\"${escape_html(prop_text(n, "href"))}\"${ext}>${escape_html(prop_text(n, "label"))}</a>")
+        },
+        "image" => {
+            let width = if has_prop(n, "width") { " width=\"${prop_int(n, "width", 0)}\"" } else { "".clone() }
+            let height = if has_prop(n, "height") { " height=\"${prop_int(n, "height", 0)}\"" } else { "".clone() }
+            out.push("<img${class_attr(n, "")}${id_attr(n)} src=\"${escape_html(prop_text(n, "src"))}\" alt=\"${escape_html(prop_text(n, "alt"))}\"${width}${height}>")
+        },
+        "list" => {
+            let tag = if prop_bool(n, "ordered") { "ol" } else { "ul" }
+            out.push("<${tag}${class_attr(n, "")}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</${tag}>")
+        },
+        "list_item" => {
+            out.push("<li${class_attr(n, "")}${id_attr(n)}>${escape_html(prop_text(n, "text"))}")
+            render_children(mut out, n)
+            out.push("</li>")
+        },
+        "divider" => out.push("<hr${class_attr(n, "")}${id_attr(n)}>"),
+        "form" => {
+            let method = if has_prop(n, "method") { prop_text(n, "method") } else { "post".clone() }
+            out.push("<form${class_attr(n, "")}${id_attr(n)} method=\"${escape_html(method)}\" data-action=\"${escape_html(prop_text(n, "action"))}\">")
+            render_children(mut out, n)
+            out.push("</form>")
+        },
+        "input" => {
+            let kind = if has_prop(n, "kind") { prop_text(n, "kind") } else { "text".clone() }
+            let placeholder = if has_prop(n, "placeholder") {
+                " placeholder=\"${escape_html(prop_text(n, "placeholder"))}\""
+            } else { "".clone() }
+            let value = if has_prop(n, "value") {
+                " value=\"${escape_html(prop_text(n, "value"))}\""
+            } else { "".clone() }
+            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<input${id_attr(n)} type=\"${escape_html(kind)}\" name=\"${escape_html(prop_text(n, "name"))}\"${placeholder}${value}${bool_attr(n, "required")}${bool_attr(n, "disabled")}></label>")
+        },
+        "textarea" => {
+            let placeholder = if has_prop(n, "placeholder") {
+                " placeholder=\"${escape_html(prop_text(n, "placeholder"))}\""
+            } else { "".clone() }
+            let rows = prop_int(n, "rows", 4)
+            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<textarea${id_attr(n)} name=\"${escape_html(prop_text(n, "name"))}\" rows=\"${rows}\"${placeholder}${bool_attr(n, "required")}${bool_attr(n, "disabled")}>${escape_html(prop_text(n, "value"))}</textarea></label>")
+        },
+        "select" => {
+            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<select${id_attr(n)} name=\"${escape_html(prop_text(n, "name"))}\"${bool_attr(n, "required")}${bool_attr(n, "disabled")}>")
+            render_children(mut out, n)
+            out.push("</select></label>")
+        },
+        "option" => {
+            out.push("<option value=\"${escape_html(prop_text(n, "value"))}\"${bool_attr(n, "selected")}>${escape_html(prop_text(n, "label"))}</option>")
+        },
+        "checkbox" => {
+            out.push("<label${class_attr(n, "")}><input${id_attr(n)} type=\"checkbox\" name=\"${escape_html(prop_text(n, "name"))}\"${bool_attr(n, "checked")}${bool_attr(n, "disabled")}>${escape_html(prop_text(n, "label"))}</label>")
+        },
+        "progress" => {
+            out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<progress${id_attr(n)} value=\"${prop_int(n, "value", 0)}\" max=\"${prop_int(n, "max", 0)}\"></progress></label>")
+        },
+        _ => {},
+    }
+    out
+}
+
+// Validate, then render to safe HTML. An invalid tree renders nothing:
+// the caller gets every validation error instead of partial markup.
+pub fn render_with(n: Node, limits: Limits) -> Result<str, Vec<str>> {
+    match validate_with(n, limits) {
+        .Ok(_) => .Ok(render_node(n)),
+        .Err(errors) => .Err(errors),
+    }
+}
+
+pub fn render(n: Node) -> Result<str, Vec<str>> {
+    render_with(n, default_limits())
+}
+
+// ---------- JSON spec parsing ----------
+
+enum JVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(str)
+    Text(str)
+    Arr(Vec<JVal>)
+    Obj(Vec<(str, JVal)>)
+}
+
+struct Parser {
+    src: str
+    pos: u64
+}
+
+fn p_peek(p: Parser) -> u8 {
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+fn p_skip_ws(mut p: Parser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, code: u64) {
+    if code < 128 {
+        buf.push_byte(code.to_u8())
+    } else if code < 2048 {
+        buf.push_byte((192 + code / 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        buf.push_byte((224 + code / 4096).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else {
+        buf.push_byte((240 + code / 262144).to_u8())
+        buf.push_byte((128 + (code / 4096) % 64).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    }
+}
+
+fn p_hex4(mut p: Parser) -> Result<u64, str> {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        if p.pos >= p.src.len() { return .Err("truncated unicode escape at ${p.pos}") }
+        let digit = hex_value(p.src.byte(p.pos))
+        if digit < 0 { return .Err("bad hex digit at ${p.pos}") }
+        value = value * 16 + digit.to_u64()
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+fn p_string(mut p: Parser) -> Result<str, str> {
+    if p_peek(p) != 34 { return .Err("expected string at ${p.pos}") }
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.src.len() { return .Err("unterminated string".clone()) }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b < 32 { return .Err("control character in string at ${p.pos}") }
+        if b == 92 {
+            p.pos = p.pos + 1
+            if p.pos >= p.src.len() { return .Err("unterminated escape".clone()) }
+            let esc = p.src.byte(p.pos)
+            p.pos = p.pos + 1
+            if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 47 { buf.push_byte(47) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 110 { buf.push_byte(10) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 117 {
+                let first = p_hex4(mut p)
+                if first is .Err(msg) { return .Err(msg.clone()) }
+                let code = match first { .Ok(v) => v, .Err(_) => 0 }
+                if code >= 55296 && code <= 56319 &&
+                    p.pos + 1 < p.src.len() &&
+                    p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                    p.pos = p.pos + 2
+                    let second = p_hex4(mut p)
+                    if second is .Err(msg) { return .Err(msg.clone()) }
+                    let low = match second { .Ok(v) => v, .Err(_) => 0 }
+                    if low >= 56320 && low <= 57343 {
+                        push_utf8(mut buf, 65536 + (code - 55296) * 1024 + (low - 56320))
+                    } else {
+                        push_utf8(mut buf, 65533)
+                    }
+                } else if code >= 55296 && code <= 57343 {
+                    push_utf8(mut buf, 65533)
+                } else {
+                    push_utf8(mut buf, code)
+                }
+            } else {
+                return .Err("bad escape at ${p.pos}")
+            }
+            continue
+        }
+        buf.push_byte(b)
+        p.pos = p.pos + 1
+    }
+    match (try buf.to_str()) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("spec text is not valid UTF-8".clone()),
+    }
+}
+
+fn p_literal(mut p: Parser, word: str) -> bool {
+    if p.pos + word.len() > p.src.len() { return false }
+    if p.src[p.pos..p.pos + word.len()] != word { return false }
+    p.pos = p.pos + word.len()
+    true
+}
+
+fn p_number(mut p: Parser) -> Result<JVal, str> {
+    let start = p.pos
+    if p_peek(p) == 45 { p.pos = p.pos + 1 }
+    if !is_digit(p_peek(p)) { return .Err("bad number at ${start}") }
+    if p_peek(p) == 48 {
+        p.pos = p.pos + 1
+    } else {
+        loop {
+            if !is_digit(p_peek(p)) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let is_float = false
+    if p_peek(p) == 46 {
+        is_float = true
+        p.pos = p.pos + 1
+        if !is_digit(p_peek(p)) { return .Err("bad number at ${start}") }
+        loop {
+            if !is_digit(p_peek(p)) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if p_peek(p) == 101 || p_peek(p) == 69 {
+        is_float = true
+        p.pos = p.pos + 1
+        if p_peek(p) == 43 || p_peek(p) == 45 { p.pos = p.pos + 1 }
+        if !is_digit(p_peek(p)) { return .Err("bad number at ${start}") }
+        loop {
+            if !is_digit(p_peek(p)) { break }
+            p.pos = p.pos + 1
+        }
+    }
+    let token = p.src[start..p.pos].clone()
+    if is_float { return .Ok(.Float(token)) }
+    let parsed: Option<i64> = try std.num.parse_i64(token)
+    match parsed {
+        .Some(v) => .Ok(.Int(v)),
+        .None => .Err("integer out of range at ${start}"),
+    }
+}
+
+fn p_value(mut p: Parser, depth: u64) -> Result<JVal, str> {
+    if depth > 64 { return .Err("spec JSON is nested too deeply".clone()) }
+    p_skip_ws(mut p)
+    let b = p_peek(p)
+    if b == 123 {
+        p.pos = p.pos + 1
+        let entries = Vec.new<(str, JVal)>()
+        p_skip_ws(mut p)
+        if p_peek(p) == 125 {
+            p.pos = p.pos + 1
+            return .Ok(.Obj(entries))
+        }
+        loop {
+            p_skip_ws(mut p)
+            let key_r = p_string(mut p)
+            if key_r is .Err(msg) { return .Err(msg.clone()) }
+            let key = match key_r { .Ok(v) => v, .Err(_) => "".clone() }
+            p_skip_ws(mut p)
+            if p_peek(p) != 58 { return .Err("expected ':' at ${p.pos}") }
+            p.pos = p.pos + 1
+            let value_r = p_value(mut p, depth + 1)
+            if value_r is .Err(msg) { return .Err(msg.clone()) }
+            let value = match value_r { .Ok(v) => v, .Err(_) => JVal.Null }
+            entries.push((key, value))
+            p_skip_ws(mut p)
+            if p_peek(p) == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p_peek(p) == 125 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected ',' or '}' at ${p.pos}")
+        }
+        return .Ok(.Obj(entries))
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let items = Vec.new<JVal>()
+        p_skip_ws(mut p)
+        if p_peek(p) == 93 {
+            p.pos = p.pos + 1
+            return .Ok(.Arr(items))
+        }
+        loop {
+            let value_r = p_value(mut p, depth + 1)
+            if value_r is .Err(msg) { return .Err(msg.clone()) }
+            let item = match value_r { .Ok(v) => v.clone(), .Err(_) => JVal.Null }
+            items.push(item)
+            p_skip_ws(mut p)
+            if p_peek(p) == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p_peek(p) == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected ',' or ']' at ${p.pos}")
+        }
+        return .Ok(.Arr(items))
+    }
+    if b == 34 {
+        let r = p_string(mut p)
+        return match r { .Ok(v) => .Ok(.Text(v)), .Err(msg) => .Err(msg.clone()) }
+    }
+    if b == 45 || is_digit(b) { return p_number(mut p) }
+    if p_literal(mut p, "true") { return .Ok(.Bool(true)) }
+    if p_literal(mut p, "false") { return .Ok(.Bool(false)) }
+    if p_literal(mut p, "null") { return .Ok(.Null) }
+    .Err("unexpected character at ${p.pos}")
+}
+
+fn jval_to_node(mut errors: Vec<str>, path: str, value: JVal) -> Node {
+    let entries = match value {
+        .Obj(e) => e,
+        _ => {
+            errors.push("${path}: a node must be a JSON object")
+            return node("stack")
+        },
+    }
+    let component = "".clone()
+    let props = Map.new<str, PropValue>()
+    let children = Vec.new<Node>()
+    let seen = Vec.new<str>()
+    for entry in entries {
+        let key = entry.0.clone()
+        if one_of(key, seen) {
+            errors.push("${path}: duplicate key '${key}'")
+            continue
+        }
+        seen.push(key.clone())
+        if key == "component" {
+            match entry.1 {
+                .Text(s) => component = s.clone(),
+                _ => errors.push("${path}: 'component' must be a string"),
+            }
+        } else if key == "text" {
+            // Shorthand for props.text; a conflict with props is an error.
+            match entry.1 {
+                .Text(s) => {
+                    if props.contains("text") {
+                        errors.push("${path}: 'text' given both at top level and in props")
+                    } else {
+                        props.insert("text".clone(), .Text(s.clone()))
+                    }
+                },
+                _ => errors.push("${path}: 'text' must be a string"),
+            }
+        } else if key == "props" {
+            match entry.1 {
+                .Obj(prop_entries) => {
+                    for prop in prop_entries {
+                        let name = prop.0.clone()
+                        if props.contains(name) {
+                            errors.push("${path}: duplicate prop '${name}'")
+                            continue
+                        }
+                        match prop.1 {
+                            .Text(s) => props.insert(name, .Text(s.clone())),
+                            .Bool(v) => props.insert(name, .Bool(v)),
+                            .Int(v) => props.insert(name, .Int(v)),
+                            _ => errors.push("${path}: prop '${name}' must be a string, boolean, or integer"),
+                        }
+                    }
+                },
+                _ => errors.push("${path}: 'props' must be a JSON object"),
+            }
+        } else if key == "children" {
+            match entry.1 {
+                .Arr(items) => {
+                    let i: u64 = 0
+                    loop {
+                        if i >= items.len() { break }
+                        children.push(jval_to_node(mut errors,
+                            "${path}.children[${i}]", items[i].clone()))
+                        i = i + 1
+                    }
+                },
+                _ => errors.push("${path}: 'children' must be a JSON array"),
+            }
+        } else {
+            errors.push("${path}: key '${key}' is not allowed in a node")
+        }
+    }
+    if component.is_empty() {
+        errors.push("${path}: a node needs a 'component' name")
+    }
+    Node { component: component, props: props, children: children }
+}
+
+// Parse a JSON spec into a typed tree and validate it. Every problem
+// found (syntax, shape, allowlist, ranges) comes back in one list.
+pub fn parse_spec(json: str) -> Result<Node, Vec<str>> {
+    parse_spec_with(json, default_limits())
+}
+
+pub fn parse_spec_with(json: str, limits: Limits) -> Result<Node, Vec<str>> {
+    let errors = Vec.new<str>()
+    if json.len() > 1000000 {
+        errors.push("spec JSON is longer than 1000000 bytes")
+        return .Err(errors)
+    }
+    let p = Parser { src: json.clone(), pos: 0 }
+    let parsed = p_value(mut p, 0)
+    if parsed is .Err(msg) {
+        errors.push(msg.clone())
+        return .Err(errors)
+    }
+    p_skip_ws(mut p)
+    if p.pos < p.src.len() {
+        errors.push("trailing content at ${p.pos}")
+        return .Err(errors)
+    }
+    let value = match parsed { .Ok(v) => v, .Err(_) => JVal.Null }
+    let tree = jval_to_node(mut errors, "root", value)
+    if !errors.is_empty() { return .Err(errors) }
+    match validate_with(tree, limits) {
+        .Ok(_) => .Ok(tree),
+        .Err(found) => .Err(found),
+    }
+}
+
+// Parse and render in one step: the entry point for model output.
+pub fn render_json(json: str) -> Result<str, Vec<str>> {
+    match parse_spec(json) {
+        .Ok(tree) => .Ok(render_node(tree)),
+        .Err(errors) => .Err(errors),
+    }
+}
+
+// ---------- JSON serialization ----------
+
+fn json_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            let hex = "0123456789abcdef"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn to_json(n: Node) -> str {
+    let props = Vec.new<str>()
+    n.props.for_each({ name, value =>
+        let rendered = match value {
+            .Text(s) => "\"${json_escape(s)}\"",
+            .Bool(v) => if v { "true".clone() } else { "false".clone() },
+            .Int(v) => "${v}",
+        }
+        props.push("\"${json_escape(name)}\":${rendered}")
+    })
+    let children = Vec.new<str>()
+    for child in n.children { children.push(to_json(child)) }
+    "{\"component\":\"${json_escape(n.component)}\",\"props\":{${std.text.join(props, ",")}},\"children\":[${std.text.join(children, ",")}]}"
+}

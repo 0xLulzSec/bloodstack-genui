@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_genui; not part of the library.
+Package {
+    name: "bloodstack_genui_example"
+    version: "0.1.0"
+    entry: "bloodstack_genui.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "bloodstack_genui", source: .Path { path: ".." }, caps: [] }
+    ]
+}

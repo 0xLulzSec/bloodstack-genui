@@ -1,0 +1,292 @@
+namespace bloodstack_genui
+
+fn html_of(n: Node) -> str {
+    match render(n) { .Ok(v) => v, .Err(_) => "".clone() }
+}
+
+fn json_html(spec: str) -> str {
+    match render_json(spec) { .Ok(v) => v, .Err(_) => "".clone() }
+}
+
+fn errors_of(n: Node) -> Vec<str> {
+    match validate(n) { .Ok(_) => Vec.new<str>(), .Err(e) => e.clone() }
+}
+
+fn joined(errors: Vec<str>) -> str { std.text.join(errors, " | ") }
+
+test "builders render semantic html" {
+    let tree = stack([
+        heading(1, "Title"),
+        text_node("Body copy"),
+        button("Save", "save"),
+    ])
+    let html = html_of(tree)
+    assert html.contains("<h1")
+    assert html.contains(">Title</h1>")
+    assert html.contains(">Body copy</p>")
+    assert html.contains("data-action=\"save\"")
+    assert html.contains("genui-stack")
+}
+
+test "text is escaped, never markup" {
+    let html = html_of(text_node("<script>alert('x')</script> & \"quotes\""))
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("&amp;")
+    assert html.contains("&quot;quotes&quot;")
+    assert html.contains("&#39;x&#39;")
+}
+
+test "attribute values are escaped" {
+    let html = html_of(image("/a.png", "a \"quoted\" <alt>"))
+    assert html.contains("alt=\"a &quot;quoted&quot; &lt;alt&gt;\"")
+    let input_html = html_of(input("email", "Email").with_text_prop("placeholder", "\"><svg onload=x>"))
+    assert !input_html.contains("\"><svg")
+    assert input_html.contains("&quot;&gt;&lt;svg")
+}
+
+test "script and raw html components are rejected" {
+    assert validate(node("script").with_text_prop("text", "alert(1)")) is .Err(_)
+    assert validate(node("iframe")) is .Err(_)
+    assert validate(node("div")) is .Err(_)
+    assert render_json("{\"component\":\"script\",\"text\":\"alert(1)\"}") is .Err(_)
+    assert render_json("{\"component\":\"img\",\"props\":{\"src\":\"x\",\"onerror\":\"alert(1)\"}}") is .Err(_)
+}
+
+test "handler style and raw props are rejected" {
+    for prop in ["onclick", "onerror", "onload", "style", "html", "innerHTML",
+                 "href", "src", "class", "data-x"] {
+        let n = text_node("hi").with_text_prop(prop, "alert(1)")
+        assert validate(n) is .Err(_)
+    }
+    let spec = "{\"component\":\"button\",\"props\":{\"label\":\"Go\",\"action\":\"go\",\"onclick\":\"steal()\"}}"
+    assert render_json(spec) is .Err(_)
+}
+
+test "javascript and other unsafe urls are rejected" {
+    for href in ["javascript:alert(1)", "JaVaScRiPt:alert(1)",
+                 " javascript:alert(1)", "java\tscript:alert(1)",
+                 "vbscript:msgbox", "data:text/html,<script>alert(1)</script>",
+                 "//evil.example/x", "https://", "http://exa mple.com",
+                 "https://user@evil.example/", "file:///etc/passwd",
+                 "&#106;avascript:alert(1)", "java\\script:alert(1)"] {
+        assert validate(link("x", href)) is .Err(_)
+    }
+}
+
+test "safe urls are accepted" {
+    for href in ["https://example.com/a?b=1&c=2", "http://example.com",
+                 "/local/path", "./sibling", "../up", "#section",
+                 "page.html", "mailto:team@example.com", "tel:+62-812-3456"] {
+        assert validate(link("x", href)) is .Ok(_)
+    }
+    let html = html_of(link("x", "https://example.com/?a=1&b=2"))
+    assert html.contains("href=\"https://example.com/?a=1&amp;b=2\"")
+}
+
+test "image src policy" {
+    assert validate(image("https://cdn.example.com/a.png", "A")) is .Ok(_)
+    assert validate(image("/a.png", "")) is .Ok(_)
+    assert validate(image("data:image/png;base64,iVBORw0KGgo=", "A")) is .Ok(_)
+    assert validate(image("data:image/svg+xml;base64,PHN2Zz4=", "A")) is .Err(_)
+    assert validate(image("data:text/html;base64,PHNjcmlwdD4=", "A")) is .Err(_)
+    assert validate(image("javascript:alert(1)", "A")) is .Err(_)
+    // alt is required even when it may be empty.
+    assert validate(node("image").with_text_prop("src", "/a.png")) is .Err(_)
+}
+
+test "required props and enum values" {
+    assert validate(node("button").with_text_prop("label", "Go")) is .Err(_)
+    assert validate(button("", "go")) is .Err(_)
+    assert validate(button("Go", "go").with_text_prop("variant", "neon")) is .Err(_)
+    assert validate(button("Go", "go").with_text_prop("variant", "danger")) is .Ok(_)
+    assert validate(text_node("x").with_text_prop("tone", "loud")) is .Err(_)
+    assert validate(heading(0, "x")) is .Err(_)
+    assert validate(heading(7, "x")) is .Err(_)
+    assert validate(heading(6, "x")) is .Ok(_)
+}
+
+test "prop types are checked" {
+    assert validate(heading(1, "x").with_text_prop("level", "1")) is .Err(_)
+    assert validate(button("Go", "go").with_text_prop("disabled", "yes")) is .Err(_)
+    assert validate(button("Go", "go").with_bool_prop("disabled", true)) is .Ok(_)
+    let html = html_of(button("Go", "go").with_bool_prop("disabled", true))
+    assert html.contains("disabled")
+}
+
+test "action and id patterns block injection" {
+    for action in ["alert(1)", "Save", "a b", "a;b", ".save", "save.", "a..b",
+                   "\" onmouseover=\"x", ""] {
+        assert validate(button("Go", action)) is .Err(_)
+    }
+    assert validate(button("Go", "cart.checkout-2")) is .Ok(_)
+    assert validate(text_node("x").with_text_prop("id", "a\" onmouseover=\"x")) is .Err(_)
+    assert validate(text_node("x").with_text_prop("id", "main-1")) is .Ok(_)
+}
+
+test "child rules for list select and leaves" {
+    assert validate(list([list_item("one"), list_item("two")])) is .Ok(_)
+    assert validate(list([text_node("nope")])) is .Err(_)
+    assert validate(stack([list_item("orphan")])) is .Err(_)
+    assert validate(select("color", "Color", [option("Red", "red")])) is .Ok(_)
+    assert validate(select("color", "Color", [])) is .Err(_)
+    assert validate(select("color", "Color", [text_node("Red")])) is .Err(_)
+    assert validate(stack([option("Red", "red")])) is .Err(_)
+    assert validate(text_node("leaf").with_child(text_node("child"))) is .Err(_)
+    assert validate(divider().with_child(text_node("child"))) is .Err(_)
+}
+
+test "nested forms are rejected" {
+    let inner = form("inner.submit", [input("a", "A")])
+    let outer = form("outer.submit", [stack([inner])])
+    assert validate(outer) is .Err(_)
+    let ok_form = form("signup", [
+        input("email", "Email").with_text_prop("kind", "email").with_bool_prop("required", true),
+        checkbox("agree", "I agree"),
+        button("Join", "signup.submit"),
+    ])
+    assert validate(ok_form) is .Ok(_)
+    let html = html_of(ok_form)
+    assert html.contains("<form")
+    assert html.contains("data-action=\"signup\"")
+    assert html.contains("type=\"email\"")
+    assert html.contains("type=\"checkbox\"")
+}
+
+test "form controls render labels" {
+    let html = html_of(stack([
+        textarea("notes", "Notes").with_text_prop("value", "</textarea><script>x</script>"),
+        select("size", "Size", [option("Small", "s"), option("Large", "l").with_bool_prop("selected", true)]),
+        progress("Upload", 40, 100),
+    ]))
+    assert !html.contains("</textarea><script>")
+    assert html.contains("&lt;/textarea&gt;")
+    assert html.contains("<option value=\"l\" selected>Large</option>")
+    assert html.contains("<progress value=\"40\" max=\"100\">")
+    assert validate(progress("Upload", 101, 100)) is .Err(_)
+    assert validate(progress("Upload", 1, 0)) is .Err(_)
+}
+
+test "external links get rel protection" {
+    let html = html_of(link("Docs", "https://example.com").with_bool_prop("external", true))
+    assert html.contains("target=\"_blank\"")
+    assert html.contains("rel=\"noopener noreferrer\"")
+    let plain = html_of(link("Docs", "/docs"))
+    assert !plain.contains("target=")
+}
+
+test "validation reports every problem with paths" {
+    let tree = stack([
+        node("script"),
+        button("Go", "BAD ACTION"),
+        link("x", "javascript:alert(1)"),
+    ])
+    let errors = errors_of(tree)
+    assert errors.len() >= 3
+    let all = joined(errors)
+    assert all.contains("root.children[0]")
+    assert all.contains("root.children[1]")
+    assert all.contains("root.children[2]")
+    // Invalid trees render nothing at all.
+    assert render(tree) is .Err(_)
+}
+
+test "limits bound depth nodes children and text" {
+    let deep = text_node("leaf")
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        deep = stack([deep])
+        i = i + 1
+    }
+    assert validate(deep) is .Err(_)
+    let wide = stack([])
+    let j: u64 = 0
+    loop {
+        if j >= 5 { break }
+        wide = wide.with_child(text_node("x"))
+        j = j + 1
+    }
+    let tight = Limits { max_depth: 8, max_nodes: 3, max_children: 2, max_text_len: 4 }
+    assert validate_with(wide, tight) is .Err(_)
+    assert validate_with(text_node("longer than four"), tight) is .Err(_)
+    assert validate_with(text_node("ok"), tight) is .Ok(_)
+}
+
+test "json spec parses and renders" {
+    let spec = "{\"component\":\"card\",\"props\":{\"title\":\"Hi <there>\",\"tone\":\"primary\"},\"children\":[{\"component\":\"text\",\"text\":\"Body\"},{\"component\":\"badge\",\"props\":{\"text\":\"new\",\"tone\":\"success\"}}]}"
+    let html = json_html(spec)
+    assert html.contains("Hi &lt;there&gt;")
+    assert html.contains(">Body</p>")
+    assert html.contains("genui-tone-success")
+    let parsed = parse_spec(spec)
+    assert parsed is .Ok(_)
+}
+
+test "json spec shape is strict" {
+    assert render_json("not json") is .Err(_)
+    assert render_json("[{\"component\":\"text\",\"text\":\"x\"}]") is .Err(_)
+    assert render_json("{\"text\":\"x\"}") is .Err(_)
+    assert render_json("{\"component\":\"text\",\"text\":\"x\",\"html\":\"<b>x</b>\"}") is .Err(_)
+    assert render_json("{\"component\":\"text\",\"text\":\"x\",\"props\":{\"text\":\"y\"}}") is .Err(_)
+    assert render_json("{\"component\":\"text\",\"component\":\"text\",\"text\":\"x\"}") is .Err(_)
+    assert render_json("{\"component\":\"text\",\"text\":\"x\"} trailing") is .Err(_)
+    assert render_json("{\"component\":\"heading\",\"props\":{\"level\":1.5,\"text\":\"x\"}}") is .Err(_)
+    assert render_json("{\"component\":\"heading\",\"props\":{\"level\":null,\"text\":\"x\"}}") is .Err(_)
+    assert render_json("{\"component\":\"stack\",\"children\":{}}") is .Err(_)
+    assert render_json("{\"component\":\"text\",\"text\":\"unterminated}") is .Err(_)
+}
+
+test "json string escapes decode then escape on render" {
+    let html = json_html("{\"component\":\"text\",\"text\":\"caf\\u00e9 \\ud83d\\ude00 <tag>\"}")
+    assert html.contains("café 😀 &lt;tag&gt;")
+    let newline = json_html("{\"component\":\"text\",\"text\":\"a\\nb\"}")
+    assert newline.contains("a\nb")
+}
+
+test "to json round trips" {
+    let tree = stack([
+        heading(2, "Quote \"and\" <angle>"),
+        button("Go", "go.now").with_bool_prop("disabled", false),
+        progress("Load", 3, 10),
+    ])
+    let json = to_json(tree)
+    let back = parse_spec(json)
+    assert back is .Ok(_)
+    let reparsed = match back { .Ok(v) => v.clone(), .Err(_) => node("stack") }
+    assert html_of(reparsed) == html_of(tree)
+    assert to_json(reparsed) == json
+}
+
+test "catalog describes the allowlist" {
+    assert is_component("stack")
+    assert is_component("button")
+    assert !is_component("script")
+    assert !is_component("div")
+    assert allowed_props("button").contains("action")
+    assert !allowed_props("button").contains("onclick")
+    assert allowed_props("nope").is_empty()
+    let catalog = catalog_json()
+    assert catalog.contains("\"component\":\"stack\"")
+    assert !catalog.contains("onclick")
+    assert !catalog.contains("\"script\"")
+}
+
+test "escape html covers all five characters" {
+    assert escape_html("&<>\"'") == "&amp;&lt;&gt;&quot;&#39;"
+    assert escape_html("plain text 123") == "plain text 123"
+    assert escape_html("") == ""
+}
+
+test "card list and layout classes" {
+    let html = html_of(stack([
+        card("Title", [list([list_item("a"), list_item("b")]).with_bool_prop("ordered", true)]),
+        row([badge("one"), badge("two")]).with_text_prop("gap", "sm").with_bool_prop("wrap", true),
+        divider(),
+    ]).with_text_prop("gap", "lg"))
+    assert html.contains("<article")
+    assert html.contains("<ol")
+    assert html.contains("genui-gap-lg")
+    assert html.contains("genui-wrap")
+    assert html.contains("<hr")
+}

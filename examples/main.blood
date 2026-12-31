@@ -1,0 +1,43 @@
+namespace bloodstack_genui
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // A spec as a model or another service would emit it.
+    let spec = "".clone()
+    spec.push("{\"component\":\"stack\",\"props\":{\"gap\":\"md\"},\"children\":[")
+    spec.push("{\"component\":\"heading\",\"props\":{\"level\":1,\"text\":\"Weekly report\"}},")
+    spec.push("{\"component\":\"text\",\"text\":\"Revenue grew <strong>12%</strong> & costs fell.\"},")
+    spec.push("{\"component\":\"card\",\"props\":{\"title\":\"Highlights\",\"tone\":\"success\"},\"children\":[")
+    spec.push("{\"component\":\"list\",\"children\":[")
+    spec.push("{\"component\":\"list_item\",\"text\":\"1,240 new signups\"},")
+    spec.push("{\"component\":\"list_item\",\"text\":\"Churn down to 1.8%\"}]}]},")
+    spec.push("{\"component\":\"progress\",\"props\":{\"label\":\"Goal\",\"value\":72,\"max\":100}},")
+    spec.push("{\"component\":\"row\",\"props\":{\"gap\":\"sm\"},\"children\":[")
+    spec.push("{\"component\":\"button\",\"props\":{\"label\":\"Export\",\"action\":\"report.export\",\"variant\":\"primary\"}},")
+    spec.push("{\"component\":\"link\",\"props\":{\"label\":\"Details\",\"href\":\"https://example.com/report\",\"external\":true}}]}]}")
+    match render_json(spec) {
+        .Ok(html) => std.sys.Stdio.write_out("${html}\n")?,
+        .Err(errors) => {
+            for e in errors { std.sys.Stdio.write_out("error: ${e}\n")? }
+        },
+    }
+
+    // The same tree built with typed helpers.
+    let tree = stack([
+        heading(2, "Built in Blood"),
+        text_node("Builders and JSON produce the same validated tree."),
+        button("Save", "save"),
+    ])
+    match render(tree) {
+        .Ok(html) => std.sys.Stdio.write_out("${html}\n")?,
+        .Err(errors) => {
+            for e in errors { std.sys.Stdio.write_out("error: ${e}\n")? }
+        },
+    }
+
+    // An injection attempt is rejected, never rendered.
+    let hostile = "{\"component\":\"link\",\"props\":{\"label\":\"x\",\"href\":\"javascript:alert(1)\"}}"
+    match render_json(hostile) {
+        .Ok(html) => std.sys.Stdio.write_out("unexpected: ${html}\n")?,
+        .Err(errors) => std.sys.Stdio.write_out("rejected: ${errors[0]}\n")?,
+    }
+}
