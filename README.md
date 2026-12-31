@@ -74,7 +74,9 @@ Builders exist for every component (`card`, `row`, `section`, `badge`,
 `link`, `image`, `list`, `list_item`, `divider`, `form`, `input`,
 `textarea`, `select`, `option`, `checkbox`, `progress`), and
 `with_text_prop` / `with_bool_prop` / `with_int_prop` / `with_child`
-adjust any node.
+adjust any node. Builders are immutable and clone the tree, so a
+long `with_child` chain is O(n²) — build wide trees in one call
+with `with_children` or `stack([...])`.
 
 ## The spec format
 
@@ -121,7 +123,7 @@ instead.
 | `list` | `id`, `ordered` | `list_item` only |
 | `list_item` | `id`, `text` | any (nested lists work) |
 | `divider` | `id` | none |
-| `form` | `id`, `action`*, `method` (`get,post`) | any, but no nested `form` |
+| `form` | `id`, `action`*, `method` (`get,post`), `autocomplete` (`off,on`), `csrf_token` (16–512 token chars, rendered as hidden `_csrf`) | any, but no nested `form` |
 | `input` | `id`, `name`*, `label`*, `kind` (`text,email,password,number,tel,url,search,date`), `placeholder`, `value`, `required`, `disabled`, `autocomplete` (allowlisted tokens such as `email`, `current-password`, `one-time-code`) | none |
 | `textarea` | `id`, `name`*, `label`*, `placeholder`, `value`, `rows` (1–50), `required`, `disabled` | none |
 | `select` | `id`, `name`*, `label`*, `required`, `disabled` | `option` only, at least one |
@@ -156,10 +158,12 @@ the errors instead of partial markup.
   never a candidate list; a comma inside that URL is part of the one
   URL (CDN transform URLs keep working), and a whitespace descriptor
   (`a.png 1x`) is rejected with the rest of URL whitespace.
-- **URLs** (`href`, `src`): `http`/`https` with a public host (a
+- **URLs** (`href`, `src`): `https` only (plain `http` is rejected)
+  with a public host (a
   dotted name with an alphabetic TLD, or a public dotted-quad IPv4
   literal; optional numeric port 1–65535), same-site relative
-  references (`/path`, `./a`, `../a`, `#frag`, `page.html`), plus
+  references (`/path`, `./a`, `#frag`, `page.html`; parent-directory
+  traversal `../a` is rejected in any percent-encoding layer), plus
   plain `mailto:`/`tel:` for links and strict base64
   `data:image/png|jpeg|gif|webp` for images. Every other scheme —
   `javascript:`, `vbscript:`, `data:text/html`, `file:` — is
@@ -176,7 +180,8 @@ the errors instead of partial markup.
   (`?subject=`, `&bcc=`), so a spec cannot pre-fill a message.
   Images are raster only: a `src` whose path names an `svg`, `svgz`,
   `xml`, `xhtml`, `html`, `htm`, or `mhtml` document (including
-  percent-encoded and double-extension forms such as `/x%2esvg` or
+  percent-encoded (decoded until stable, so quadruple-encoded forms
+  count too) and double-extension forms such as `/x%2esvg` or
   `/x.svg.png`) is rejected, matching the data-URI policy — document
   script runs if the viewer opens the image directly, even though
   `<img>` would not run it. A link `href` to an `svg`/`svgz` document
@@ -195,7 +200,8 @@ the errors instead of partial markup.
   well-formed name such as `admin.delete` is still only a name until
   your table gives it meaning.
 - **Identifiers**: `id` and field `name` must match
-  `[A-Za-z][A-Za-z0-9_-]*`, ids must be unique across the tree, and
+  `[A-Za-z][A-Za-z0-9_-]*`, ids must be unique across the tree,
+  field names must be unique within their form, and
   field names that would clobber the form element in the browser are
   rejected: the form API (`submit`, `action`, `method`, `elements`,
   `requestSubmit`, …), the element/node API a host reads back
@@ -217,7 +223,10 @@ the errors instead of partial markup.
   (`current-password` only on a password field, `one-time-code` only
   on text/number/tel, and so on), so a spec cannot ask the browser
   or a password manager to fill a credential into a field it can
-  read back.
+  read back. A form may carry `autocomplete` (`off`/`on`) and a
+  host-supplied `csrf_token`, rendered as a hidden `_csrf` field;
+  hosts dispatching state-changing actions must supply one and
+  verify it server-side (the library cannot mint or check tokens).
 - **Text**: C0/C1 control characters (other than tab/newline) and
   bidi/format controls (U+202A–U+202E, U+2066–U+2069, …) are
   rejected in every text prop, so labels cannot be spoofed by
@@ -226,7 +235,7 @@ the errors instead of partial markup.
 - **Escaping**: text and attribute output escape `& < > " '`
   (`escape_html` is public and also replaces control/bidi characters
   with U+FFFD). External links get
-  `target="_blank" rel="noopener noreferrer"`, other `http(s)` links
+  `target="_blank" rel="noopener noreferrer"`, other `https` links
   get `rel="noreferrer"`, and images get
   `referrerpolicy="no-referrer"`, so a spec-chosen host does not
   learn the embedding page URL. Validation errors escape and

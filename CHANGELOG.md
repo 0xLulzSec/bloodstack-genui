@@ -5,9 +5,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-## [0.1.0] - 2027-01-01
-
 ### Security
+
+- Hardening (audit GENUI-01..05 + Rumi batch45): URL extension and
+  traversal checks decode percent-encoding until stable (bounded,
+  fail-closed past the bound), so quadruple-encoded `.svg` and
+  `../` forms are rejected; plain `http` URLs and parent-directory
+  traversal are rejected (breaking: use `https` / non-traversing
+  relative references); duplicate field names within a form are
+  rejected (breaking for same-name checkbox groups); id uniqueness
+  is Map-based (linear, not quadratic); stored prop names are capped
+  during validation; `form` gains `autocomplete` (`off`/`on`) and
+  optional host-supplied `csrf_token` rendered as hidden `_csrf`.
 
 - Audit fix: `to_json`/`json_escape` no longer panics on non-ASCII
   text (verbatim runs instead of per-byte slicing); a lone high
@@ -102,6 +111,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Typed component tree (`Node`, `PropValue`) with builder helpers for
@@ -119,16 +130,5 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   serialization (`to_json`) with round-trip support.
 - Component catalog introspection (`components`, `allowed_props`,
   `catalog_json`) for describing the allowlist to spec producers.
-
-### Honest limits
-
-- Defence in depth for untrusted specs, not a substitute for a
-  Content-Security-Policy and correct output handling in the
-  serving application. Only the allowlisted components and
-  props exist: no arbitrary HTML, inline style, or script can
-  be expressed, and an invalid tree renders nothing. Tree size
-  is bounded by `Limits` up to hard ceilings (depth 512,
-  100,000 nodes, 10,000 children per node, 1,000,000 bytes per
-  text prop). Nothing here is audited or certified.
 
 Tested with Blood toolchain 0.0.28.

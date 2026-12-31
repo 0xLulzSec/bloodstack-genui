@@ -81,6 +81,9 @@ pub fn Node.with_int_prop(n: Node, name: str, value: i64) -> Node {
     out
 }
 
+// Builders are immutable: each with_* clones the whole tree, so a
+// chain of with_child calls is O(n^2). Build wide trees in one call
+// with with_children / stack([...]) / row([...]) instead.
 pub fn Node.with_child(n: Node, child: Node) -> Node {
     let out = n.clone()
     out.children.push(child.clone())
@@ -174,7 +177,7 @@ pub fn allowed_props(component: str) -> Vec<str> {
         "list" => "id,ordered",
         "list_item" => "id,text",
         "divider" => "id",
-        "form" => "id,action,method",
+        "form" => "id,action,method,autocomplete,csrf_token",
         "input" => "id,name,label,kind,placeholder,value,required,disabled,autocomplete",
         "textarea" => "id,name,label,placeholder,value,rows,required,disabled",
         "select" => "id,name,label,required,disabled",
@@ -404,7 +407,7 @@ fn valid_authority(authority: str) -> bool {
     valid_host(host)
 }
 
-// Only http/https, mailto/tel (links), same-site relative references,
+// Only https, mailto/tel (links), same-site relative references,
 // and (for images) base64 raster data URIs pass. Every other scheme,
 // whitespace/control smuggling, quotes, angle brackets, backslashes,
 // and protocol-relative references are rejected.
@@ -424,7 +427,11 @@ fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
     // Entity references have no place in a URL we emit; they are how
     // encoded schemes try to slip past a scheme check.
     if lower.contains("&#") { return false }
-    if lower.starts_with("#") || lower.starts_with("./") || lower.starts_with("../") {
+    // No parent-directory traversal in any encoding layer: a spec
+    // must not navigate or fetch outside the context it was placed
+    // in ("../admin", "/a/../../b", "%252e%252e%252fadmin").
+    if url_has_traversal(url) { return false }
+    if lower.starts_with("#") || lower.starts_with("./") {
         return true
     }
     if lower.starts_with("/") {
@@ -442,7 +449,9 @@ fn valid_url(url: str, allow_contact: bool, allow_data_image: bool) -> bool {
     }
     let scheme = lower[0..at].clone()
     let rest = url[at + 1..url.len()].clone()
-    if scheme == "https" || scheme == "http" {
+    // https only: plain http is mixed content on an https page and
+    // lets a network attacker rewrite the destination.
+    if scheme == "https" {
         if !rest.starts_with("//") || rest.len() <= 2 { return false }
         let authority = rest[2..rest.len()].clone()
         // The authority ends at the first '/', '?', or '#'.
@@ -579,6 +588,10 @@ fn hex_digit_value(b: u8) -> i64 {
 
 // Lowercase with %XX sequences decoded, so "/x%2esvg" and "/x.%73vg"
 // are seen as the ".svg" path a server or browser may resolve.
+// Byte-safe: any byte >= 128 (raw or %XX-decoded) becomes '?', so the
+// result is always valid UTF-8 and a decoded ASCII marker can never
+// be hidden behind an invalid sequence such as "/x%2esvg%ff" (the
+// old to_str() fallback returned the still-encoded input).
 fn decoded_lower(s: str) -> str {
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -589,17 +602,56 @@ fn decoded_lower(s: str) -> str {
             let lo = hex_digit_value(s.byte(i + 2))
             if hi >= 0 && lo >= 0 {
                 let v = hi.to_u64() * 16 + lo.to_u64()
-                if v >= 65 && v <= 90 { buf.push_byte((v + 32).to_u8()) }
+                if v >= 128 { buf.push_byte(63) }
+                else if v >= 65 && v <= 90 { buf.push_byte((v + 32).to_u8()) }
                 else { buf.push_byte(v.to_u8()) }
                 i = i + 3
                 continue
             }
         }
         let b = s.byte(i)
-        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        if b >= 128 { buf.push_byte(63) }
+        else if b >= 65 && b <= 90 { buf.push_byte(b + 32) }
+        else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ascii_lower(s)
+    match (try buf.to_str()) {
+        .Ok(v) => v,
+        .Err(_) => "?".clone(),
+    }
+}
+
+// Decode repeatedly until stable (bounded at 16 layers), returning
+// (decoded, stable). Quadruple-encoded input such as
+// "/x%2525252esvg" must be seen as ".svg": a fixed 3-pass decode
+// let it through. Not stable within the bound is fail-closed:
+// callers reject.
+fn fully_decoded_lower(s: str) -> (str, bool) {
+    let current = decoded_lower(s)
+    let layer: u64 = 1
+    loop {
+        if layer >= 16 { break }
+        let next = decoded_lower(current)
+        if next == current { return (current, true) }
+        current = next
+        layer = layer + 1
+    }
+    let probe = decoded_lower(current)
+    (current.clone(), probe == current)
+}
+
+// True when the URL path contains a ".." segment in any encoding
+// layer, or is encoded past the decode bound.
+fn url_has_traversal(url: str) -> bool {
+    let decoded = fully_decoded_lower(url_path(url))
+    if !decoded.1 { return true }
+    for segment in decoded.0.split("/") {
+        if segment == ".." || segment.starts_with("..;") ||
+            segment.contains("..\\") {
+            return true
+        }
+    }
+    false
 }
 
 // True when any dot-extension token in the URL path is in the list:
@@ -607,11 +659,9 @@ fn decoded_lower(s: str) -> str {
 // content negotiation and path-info handling can serve the document
 // type an earlier extension names. Query and fragment never count.
 fn url_path_has_extension(url: str, extensions: str) -> bool {
-    // Decode repeatedly (bounded): a double-encoded "/x%252esvg"
-    // or "/x%252esvg%253f.png" is ".svg" to any hop that decodes
-    // twice, and the '?'/'#' it hides must not end the path early
-    // on the first pass either.
-    let path = decoded_lower(decoded_lower(decoded_lower(url_path(url))))
+    let decoded = fully_decoded_lower(url_path(url))
+    if !decoded.1 { return true }
+    let path = decoded.0.clone()
     let i: u64 = 0
     loop {
         if i >= path.len() { break }
@@ -888,7 +938,12 @@ fn check_url(mut errors: Vec<str>, path: str, n: Node, name: str,
 fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
     let allowed = allowed_props(n.component)
     let prop_names = Vec.new<str>()
-    n.props.for_each({ name, _value => prop_names.push(name.clone()) })
+    // Cap stored names: a hostile builder tree may carry a huge prop
+    // map; 128 stored names already prove far more props than any
+    // component allows (max 9), and unknown reporting caps at 20.
+    n.props.for_each({ name, _value =>
+        if prop_names.len() < 128 { prop_names.push(name.clone()) }
+    })
     let unknown: u64 = 0
     for name in prop_names {
         if !one_of(name, allowed) {
@@ -956,6 +1011,30 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
         "form" => {
             check_action(mut errors, path, n)
             check_enum(mut errors, path, n, "method", "get,post")
+            check_enum(mut errors, path, n, "autocomplete", "off,on")
+            // Optional host-supplied CSRF token, rendered as a hidden
+            // _csrf field. Hosts dispatching state-changing actions
+            // must supply one and verify it server-side; the token
+            // charset is the usual base64url/hex token alphabet.
+            match n.props.lookup("csrf_token") {
+                .None => {},
+                .Some(.Text(token)) => {
+                    let ok = token.len() >= 16 && token.len() <= 512
+                    let j: u64 = 0
+                    loop {
+                        if j >= token.len() { break }
+                        let b = token.byte(j)
+                        if !(is_alpha(b) || is_digit(b) || b == 45 ||
+                            b == 95 || b == 46 || b == 126 || b == 43 ||
+                            b == 47 || b == 61) { ok = false }
+                        j = j + 1
+                    }
+                    if !ok {
+                        errors.push("${path}: 'csrf_token' must be 16..512 token characters")
+                    }
+                },
+                .Some(_) => errors.push("${path}: 'csrf_token' must be a string"),
+            }
         },
         "input" => {
             check_field_name(mut errors, path, n)
@@ -1044,7 +1123,8 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
     }
 }
 
-fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
+fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Map<str, bool>,
+                 mut names: Map<str, bool>,
                  path: str, n: Node, depth: u64, in_form: bool,
                  in_get_form: bool, limits: Limits) {
     count = count + 1
@@ -1069,10 +1149,12 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
     match n.props.lookup("id") {
         .Some(.Text(id)) => {
             if is_ident(id) {
+                // Map lookup, not a Vec scan: id uniqueness must stay
+                // O(n) at the max_nodes ceiling, not O(n^2).
                 if ids.contains(id) {
                     errors.push("${path}: duplicate id '${echo_name(id)}'")
                 } else {
-                    ids.push(id.clone())
+                    ids.insert(id.clone(), true)
                 }
             }
         },
@@ -1082,6 +1164,24 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
     // URL (history, logs, referrers) on a native submit.
     if n.component == "input" && prop_text(n, "kind") == "password" && in_get_form {
         errors.push("${path}: a password input must not be inside a 'get' form")
+    }
+    // Field names must be unique within their form (or the root
+    // scope): duplicates make submitted values and label targeting
+    // ambiguous and let one field shadow another.
+    if n.component == "input" || n.component == "textarea" ||
+        n.component == "select" || n.component == "checkbox" {
+        match n.props.lookup("name") {
+            .Some(.Text(field)) => {
+                if is_ident(field) {
+                    if names.contains(field) {
+                        errors.push("${path}: duplicate field name '${echo_name(field)}'")
+                    } else {
+                        names.insert(field.clone(), true)
+                    }
+                }
+            },
+            _ => {},
+        }
     }
     if n.children.len() > limits.max_children {
         errors.push("${path}: '${n.component}' has more than ${limits.max_children} children")
@@ -1121,6 +1221,8 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
     let child_in_form = in_form || n.component == "form"
     let child_in_get_form = in_get_form ||
         (n.component == "form" && prop_text(n, "method") == "get")
+    let saved_names = names.clone()
+    if n.component == "form" { names = Map.new<str, bool>() }
     let parent_errors: u64 = 0
     let i: u64 = 0
     loop {
@@ -1139,20 +1241,24 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Vec<str>,
                 errors.push("${path}.children[${i}]: 'list_item' belongs inside 'list'")
             }
         }
-        validate_node(mut errors, mut count, mut ids, "${path}.children[${i}]",
+        validate_node(mut errors, mut count, mut ids, mut names,
+                      "${path}.children[${i}]",
                       child, depth + 1, child_in_form, child_in_get_form, limits)
         i = i + 1
     }
     if parent_errors > 20 {
         errors.push("${path}: and ${parent_errors - 20} more misplaced children")
     }
+    names = saved_names
 }
 
 pub fn validate_with(n: Node, limits: Limits) -> Result<(), Vec<str>> {
     let errors = Vec.new<str>()
     let count: u64 = 0
-    let ids = Vec.new<str>()
-    validate_node(mut errors, mut count, mut ids, "root", n, 1, false, false,
+    let ids = Map.new<str, bool>()
+    let names = Map.new<str, bool>()
+    validate_node(mut errors, mut count, mut ids, mut names, "root", n, 1,
+                  false, false,
                   effective_limits(limits))
     if errors.is_empty() { .Ok(()) } else { .Err(errors) }
 }
@@ -1269,7 +1375,13 @@ fn render_node(n: Node) -> str {
         "divider" => out.push("<hr${class_attr(n, "")}${id_attr(n)}>"),
         "form" => {
             let method = if has_prop(n, "method") { prop_text(n, "method") } else { "post".clone() }
-            out.push("<form${class_attr(n, "")}${id_attr(n)} method=\"${escape_html(method)}\" data-action=\"${escape_html(prop_text(n, "action"))}\">")
+            let autocomplete = if has_prop(n, "autocomplete") {
+                " autocomplete=\"${escape_html(prop_text(n, "autocomplete"))}\""
+            } else { "".clone() }
+            out.push("<form${class_attr(n, "")}${id_attr(n)} method=\"${escape_html(method)}\" data-action=\"${escape_html(prop_text(n, "action"))}\"${autocomplete}>")
+            if has_prop(n, "csrf_token") {
+                out.push("<input type=\"hidden\" name=\"_csrf\" value=\"${escape_html(prop_text(n, "csrf_token"))}\">")
+            }
             render_children(mut out, n)
             out.push("</form>")
         },
