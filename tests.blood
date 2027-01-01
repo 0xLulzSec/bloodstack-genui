@@ -783,3 +783,225 @@ test "hardening GENUI-01/02/05: non-ascii json, many ids, wide builder" {
     big.push("{}]}")
     assert render_json(big) is .Err(_)
 }
+
+test "table builders and json render semantic html" {
+    let tree = table([
+        thead([tr([
+            th("Name").with_text_prop("scope", "col"),
+            th("Qty").with_text_prop("scope", "col")
+                .with_text_prop("align", "end"),
+        ])]),
+        tbody([
+            tr([th("Apples").with_text_prop("scope", "row"), td("3")]),
+            tr([td(""), td("0").with_text_prop("align", "center")]),
+        ]),
+    ]).with_text_prop("caption", "Stock").with_text_prop("id", "stock")
+    let html = html_of(tree)
+    assert html.contains("<table class=\"genui genui-table\" id=\"stock\">")
+    assert html.contains("<caption>Stock</caption>")
+    assert html.contains("<thead")
+    assert html.contains("scope=\"col\">Name</th>")
+    assert html.contains("genui-align-end")
+    assert html.contains("scope=\"row\">Apples</th>")
+    assert html.contains(">3</td>")
+    assert html.contains("</tbody></table>")
+    let spec = "{\"component\":\"table\",\"props\":{\"caption\":\"S\"},\"children\":[{\"component\":\"tbody\",\"children\":[{\"component\":\"tr\",\"children\":[{\"component\":\"td\",\"props\":{\"text\":\"x\"}}]}]}]}"
+    assert json_html(spec).contains("<caption>S</caption>")
+    assert json_html(spec).contains(">x</td>")
+    assert components().len() == 26
+    assert is_component("table") && is_component("td")
+    assert catalog_json().contains("\"component\":\"table\"")
+    assert catalog_json().contains("\"component\":\"td\"")
+    assert !catalog_json().contains("onclick")
+    // Round-trip keeps the table tree.
+    assert json_html(to_json(tree)).contains(">Apples</th>")
+}
+
+test "table cell and caption markup is escaped, never markup" {
+    let tree = table([tbody([tr([
+        td("<script>alert('x')</script>"),
+        td("\"><svg onload=alert(1)> & \"q\""),
+    ])])]).with_text_prop("caption", "</caption><img src=x onerror=alert(1)>")
+    let html = html_of(tree)
+    assert !html.contains("<script>")
+    assert !html.contains("<svg")
+    assert !html.contains("<img")
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("&lt;svg onload=alert(1)&gt;")
+    assert html.contains("&lt;/caption&gt;")
+    assert html.contains("&amp; &quot;q&quot;")
+}
+
+test "table handler url and span props are rejected" {
+    // No URL-bearing, handler, style, raw-markup, or span prop exists
+    // on any table component, so javascript:/http/traversal values
+    // have nowhere to land.
+    for prop in ["onclick", "onerror", "onload", "style", "html",
+                 "innerHTML", "href", "src", "colspan", "rowspan",
+                 "headers", "background", "action"] {
+        for value in ["javascript:alert(1)", "http://evil.example/x",
+                      "../admin"] {
+            assert validate(table([tbody([tr([td("x")])])])
+                .with_text_prop(prop, value)) is .Err(_)
+            assert validate(table([tbody([tr([
+                td("x").with_text_prop(prop, value)])])])) is .Err(_)
+            assert validate(table([thead([tr([
+                th("x").with_text_prop(prop, value)])]),
+                tbody([tr([td("y")])])])) is .Err(_)
+        }
+    }
+    let spec = "{\"component\":\"table\",\"children\":[{\"component\":\"tbody\",\"children\":[{\"component\":\"tr\",\"children\":[{\"component\":\"td\",\"props\":{\"text\":\"x\",\"onerror\":\"alert(1)\"}}]}]}]}"
+    assert render_json(spec) is .Err(_)
+    let spec2 = "{\"component\":\"table\",\"props\":{\"href\":\"javascript:alert(1)\"},\"children\":[{\"component\":\"tbody\",\"children\":[{\"component\":\"tr\",\"children\":[{\"component\":\"td\",\"props\":{\"text\":\"x\"}}]}]}]}"
+    assert render_json(spec2) is .Err(_)
+    // The pre-existing URL guards still bite next to a table.
+    assert validate(stack([table([tbody([tr([td("x")])])]),
+        link("x", "javascript:alert(1)")])) is .Err(_)
+    assert validate(stack([table([tbody([tr([td("x")])])]),
+        link("x", "http://example.com")])) is .Err(_)
+    assert validate(stack([table([tbody([tr([td("x")])])]),
+        link("x", "../admin")])) is .Err(_)
+}
+
+test "table structure is strict" {
+    // Fragments outside their structural parent, root included.
+    assert validate(thead([tr([th("x")])])) is .Err(_)
+    assert validate(tbody([tr([td("x")])])) is .Err(_)
+    assert validate(tr([td("x")])) is .Err(_)
+    assert validate(th("x")) is .Err(_)
+    assert validate(td("x")) is .Err(_)
+    assert validate(stack([td("x")])) is .Err(_)
+    assert validate(card("c", [tr([td("x")])])) is .Err(_)
+    // Empty / incomplete tables.
+    assert validate(table([])) is .Err(_)
+    assert validate(table([thead([tr([th("x")])])])) is .Err(_)
+    assert validate(table([tbody([])])) is .Err(_)
+    assert validate(table([tbody([tr([])])])) is .Err(_)
+    // Section order and count.
+    assert validate(table([tbody([tr([td("x")])]),
+        thead([tr([th("x")])])])) is .Err(_)
+    assert validate(table([thead([tr([th("x")])]),
+        thead([tr([th("y")])]), tbody([tr([td("z")])])])) is .Err(_)
+    // Wrong child types at every level; no direct rows, no rich cells.
+    assert validate(table([tr([td("x")])])) is .Err(_)
+    assert validate(table([text_node("x")])) is .Err(_)
+    assert validate(table([tbody([td("x")])])) is .Err(_)
+    assert validate(table([tbody([text_node("x")])])) is .Err(_)
+    assert validate(table([tbody([tr([text_node("x")])])])) is .Err(_)
+    assert validate(table([tbody([tr([link("x", "https://example.com")])])])) is .Err(_)
+    assert validate(table([tbody([tr([button("x", "go")])])])) is .Err(_)
+    // Nested tables cannot hide in a section, row, or cell.
+    let inner = table([tbody([tr([td("i")])])])
+    assert validate(table([tbody([inner.clone()])])) is .Err(_)
+    assert validate(table([tbody([tr([inner.clone()])])])) is .Err(_)
+    assert validate(table([tbody([tr([td("x").with_child(
+        link("x", "javascript:alert(1)"))])])])) is .Err(_)
+    assert validate(table([tbody([tr([td("x").with_child(inner.clone())])])])) is .Err(_)
+    // Header rows take only th; body rows may mix th and td.
+    assert validate(table([thead([tr([td("x")])]),
+        tbody([tr([td("y")])])])) is .Err(_)
+    assert validate(table([tbody([tr([th("h"), td("y")])])])) is .Ok(_)
+    // Ragged rows and bad enum / missing text.
+    assert validate(table([tbody([tr([td("a"), td("b")]),
+        tr([td("c")])])])) is .Err(_)
+    assert validate(table([thead([tr([th("a"), th("b")])]),
+        tbody([tr([td("c")])])])) is .Err(_)
+    assert validate(table([tbody([tr([
+        th("x").with_text_prop("scope", "col\" onclick=\"alert(1)")])])])) is .Err(_)
+    assert validate(table([tbody([tr([
+        td("x").with_text_prop("align", "evil")])])])) is .Err(_)
+    assert validate(table([tbody([tr([node("td")])])])) is .Err(_)
+    assert validate(table([tbody([tr([td("x")])])])
+        .with_text_prop("caption", "  ")) is .Err(_)
+    // Multiple tbody sections are fine.
+    assert validate(table([tbody([tr([td("a")])]),
+        tbody([tr([td("b")])])])) is .Ok(_)
+}
+
+test "table row and column caps hold under loosened limits" {
+    let wide = Limits { max_depth: 32, max_nodes: 100000,
+                        max_children: 10000, max_text_len: 10000 }
+    // 64 columns pass, 65 are rejected even with loosened limits.
+    for cells in [64u64, 65] {
+        let row_cells = Vec.new<Node>()
+        let i: u64 = 0
+        loop {
+            if i >= cells { break }
+            row_cells.push(td("x"))
+            i = i + 1
+        }
+        let tree = table([tbody([tr(row_cells)])])
+        if cells == 64 {
+            assert validate_with(tree, wide) is .Ok(_)
+        } else {
+            assert validate_with(tree, wide) is .Err(_)
+        }
+    }
+    // 500 rows pass, 501 are rejected even with loosened limits.
+    for row_count in [500u64, 501] {
+        let rows = Vec.new<Node>()
+        let i: u64 = 0
+        loop {
+            if i >= row_count { break }
+            rows.push(tr([td("x")]))
+            i = i + 1
+        }
+        let tree = table([tbody(rows)])
+        if row_count == 500 {
+            assert validate_with(tree, wide) is .Ok(_)
+        } else {
+            assert validate_with(tree, wide) is .Err(_)
+            assert joined(match validate_with(tree, wide) {
+                .Ok(_) => Vec.new<str>(), .Err(e) => e.clone(),
+            }).contains("more than 500 rows")
+        }
+    }
+    // Rows split across many tbody sections still count together.
+    let sections = Vec.new<Node>()
+    let s_i: u64 = 0
+    loop {
+        if s_i >= 6 { break }
+        let rows = Vec.new<Node>()
+        let i: u64 = 0
+        loop {
+            if i >= 100 { break }
+            rows.push(tr([td("x")]))
+            i = i + 1
+        }
+        sections.push(tbody(rows))
+        s_i = s_i + 1
+    }
+    assert validate_with(table(sections), wide) is .Err(_)
+    // Default limits still cap children per node inside a table.
+    let rows = Vec.new<Node>()
+    let i: u64 = 0
+    loop {
+        if i >= 201 { break }
+        rows.push(tr([td("x")]))
+        i = i + 1
+    }
+    assert validate(table([tbody(rows)])) is .Err(_)
+}
+
+test "table text is utf8 safe and rejects control and bidi" {
+    let tree = table([
+        thead([tr([th("café — nama"), th("数量 😀")])]),
+        tbody([tr([td("Sate — Rp15.000"), td("naïve façade ✓")])]),
+    ]).with_text_prop("caption", "Daftar harga — café")
+    let html = html_of(tree)
+    assert html.contains("café — nama")
+    assert html.contains("数量 😀")
+    assert html.contains("naïve façade ✓")
+    assert html.contains("<caption>Daftar harga — café</caption>")
+    let spec = "{\"component\":\"table\",\"children\":[{\"component\":\"tbody\",\"children\":[{\"component\":\"tr\",\"children\":[{\"component\":\"td\",\"props\":{\"text\":\"café 😀\"}}]}]}]}"
+    assert json_html(spec).contains("café 😀")
+    assert json_html(to_json(tree)).contains("数量 😀")
+    // Control and bidi characters are rejected in cells and caption,
+    // exactly as in every other text prop.
+    assert validate(table([tbody([tr([td("a\u{7}b")])])])) is .Err(_)
+    assert validate(table([tbody([tr([td("pay\u{202e}evil")])])])) is .Err(_)
+    assert validate(table([thead([tr([th("a\u{2066}b")])]),
+        tbody([tr([td("x")])])])) is .Err(_)
+    assert validate(table([tbody([tr([td("x")])])])
+        .with_text_prop("caption", "a\u{200f}b")) is .Err(_)
+}

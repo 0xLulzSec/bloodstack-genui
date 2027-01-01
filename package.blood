@@ -1,7 +1,7 @@
 /// Declarative generative-UI spec for Blood with allowlist validation and safe HTML rendering.
 Package {
     name: "bloodstack_genui"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: []
 }

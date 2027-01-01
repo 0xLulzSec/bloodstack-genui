@@ -142,6 +142,16 @@ pub fn progress(label: str, value: i64, max: i64) -> Node {
         .with_int_prop("value", value).with_int_prop("max", max)
 }
 
+// Table components are structural only: cells carry escaped text,
+// never child components, markup, handlers, or URLs. Structure is
+// table > (thead?, tbody+) > tr > (th|td), enforced in validate_node.
+pub fn table(children: Vec<Node>) -> Node { node("table").with_children(children) }
+pub fn thead(children: Vec<Node>) -> Node { node("thead").with_children(children) }
+pub fn tbody(children: Vec<Node>) -> Node { node("tbody").with_children(children) }
+pub fn tr(children: Vec<Node>) -> Node { node("tr").with_children(children) }
+pub fn th(text: str) -> Node { node("th").with_text_prop("text", text) }
+pub fn td(text: str) -> Node { node("td").with_text_prop("text", text) }
+
 // ---------- component catalog (the allowlist) ----------
 
 pub fn components() -> Vec<str> {
@@ -149,7 +159,7 @@ pub fn components() -> Vec<str> {
     for name in ["stack", "row", "section", "card", "heading", "text", "badge",
                  "button", "link", "image", "list", "list_item", "divider",
                  "form", "input", "textarea", "select", "option", "checkbox",
-                 "progress"] {
+                 "progress", "table", "thead", "tbody", "tr", "th", "td"] {
         out.push(name.clone())
     }
     out
@@ -184,6 +194,12 @@ pub fn allowed_props(component: str) -> Vec<str> {
         "option" => "label,value,selected",
         "checkbox" => "id,name,label,checked,disabled",
         "progress" => "id,label,value,max",
+        "table" => "id,caption",
+        "thead" => "id",
+        "tbody" => "id",
+        "tr" => "id",
+        "th" => "id,text,scope,align",
+        "td" => "id,text,align",
         _ => "",
     }
     if csv.is_empty() { return Vec.new<str>() }
@@ -195,7 +211,7 @@ fn is_leaf(component: str) -> bool {
         "heading" => true, "text" => true, "badge" => true, "button" => true,
         "link" => true, "image" => true, "divider" => true, "input" => true,
         "textarea" => true, "option" => true, "checkbox" => true,
-        "progress" => true,
+        "progress" => true, "th" => true, "td" => true,
         _ => false,
     }
 }
@@ -1110,6 +1126,19 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
             check_bool(mut errors, path, n, "checked")
             check_bool(mut errors, path, n, "disabled")
         },
+        "table" => check_text(mut errors, path, n, "caption", false, false, limits),
+        "thead" => {},
+        "tbody" => {},
+        "tr" => {},
+        "th" => {
+            check_text(mut errors, path, n, "text", true, true, limits)
+            check_enum(mut errors, path, n, "scope", "col,row,colgroup,rowgroup")
+            check_enum(mut errors, path, n, "align", "start,center,end")
+        },
+        "td" => {
+            check_text(mut errors, path, n, "text", true, true, limits)
+            check_enum(mut errors, path, n, "align", "start,center,end")
+        },
         "progress" => {
             check_text(mut errors, path, n, "label", true, false, limits)
             check_int_range(mut errors, path, n, "value", true, 0, 1000000)
@@ -1125,7 +1154,7 @@ fn validate_props(mut errors: Vec<str>, path: str, n: Node, limits: Limits) {
 
 fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Map<str, bool>,
                  mut names: Map<str, bool>,
-                 path: str, n: Node, depth: u64, in_form: bool,
+                 path: str, n: Node, parent: str, depth: u64, in_form: bool,
                  in_get_form: bool, limits: Limits) {
     count = count + 1
     if count > limits.max_nodes {
@@ -1159,6 +1188,18 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Map<str, bool>,
             }
         },
         _ => {},
+    }
+    // Table parts are meaningless (and foster-parented by browsers)
+    // outside their structural parent, including at the root.
+    if (n.component == "thead" || n.component == "tbody") &&
+        parent != "table" {
+        errors.push("${path}: '${n.component}' belongs inside 'table'")
+    }
+    if n.component == "tr" && parent != "thead" && parent != "tbody" {
+        errors.push("${path}: 'tr' belongs inside 'thead' or 'tbody'")
+    }
+    if (n.component == "th" || n.component == "td") && parent != "tr" {
+        errors.push("${path}: '${n.component}' belongs inside 'tr'")
     }
     // A password field in a GET form would put the credential in the
     // URL (history, logs, referrers) on a native submit.
@@ -1210,6 +1251,123 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Map<str, bool>,
             errors.push("${path}: and ${mismatches - 20} more '${n.component}' children that are not '${want}'")
         }
     }
+    if n.component == "table" {
+        // Hard table caps, independent of caller Limits: at most 500
+        // rows and 64 columns, every row the same width. Scans stop
+        // at the row cap so a hostile tree cannot make this check
+        // walk an unbounded section/row product before the node cap
+        // in the recursion below gets a chance to stop it.
+        if n.children.is_empty() {
+            errors.push("${path}: 'table' needs at least one 'tbody' child")
+        }
+        let thead_count: u64 = 0
+        let tbody_count: u64 = 0
+        let rows: u64 = 0
+        let cols: u64 = 0
+        let ragged: u64 = 0
+        let si: u64 = 0
+        loop {
+            if si >= n.children.len() || si >= limits.max_children { break }
+            let section = n.children[si].clone()
+            if section.component == "thead" {
+                thead_count = thead_count + 1
+                if si != 0 {
+                    errors.push("${path}: 'thead' must be the first child of 'table'")
+                }
+                if thead_count == 2 {
+                    errors.push("${path}: 'table' takes at most one 'thead'")
+                }
+            } else if section.component == "tbody" {
+                tbody_count = tbody_count + 1
+            } else {
+                errors.push("${path}.children[${si}]: 'table' children must be 'thead' or 'tbody'")
+            }
+            if section.component == "thead" || section.component == "tbody" {
+                let ri: u64 = 0
+                loop {
+                    if ri >= section.children.len() ||
+                        ri >= limits.max_children { break }
+                    if rows > 500 { break }
+                    rows = rows + 1
+                    let row = section.children[ri].clone()
+                    if row.component == "tr" {
+                        if cols == 0 {
+                            cols = row.children.len()
+                        } else if row.children.len() != cols {
+                            ragged = ragged + 1
+                            if ragged <= 20 {
+                                errors.push("${path}: every 'tr' in a 'table' must have the same number of cells")
+                            }
+                        }
+                    }
+                    ri = ri + 1
+                }
+            }
+            if rows > 500 { break }
+            si = si + 1
+        }
+        if tbody_count == 0 && !n.children.is_empty() {
+            errors.push("${path}: 'table' needs at least one 'tbody' child")
+        }
+        if rows > 500 {
+            errors.push("${path}: 'table' has more than 500 rows")
+        }
+        if ragged > 20 {
+            errors.push("${path}: and ${ragged - 20} more rows with a different cell count")
+        }
+    }
+    if n.component == "thead" || n.component == "tbody" {
+        if n.children.is_empty() {
+            errors.push("${path}: '${n.component}' needs at least one 'tr' child")
+        }
+        let mismatches: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= n.children.len() || i >= limits.max_children { break }
+            if n.children[i].component != "tr" {
+                mismatches = mismatches + 1
+                if mismatches <= 20 {
+                    errors.push("${path}.children[${i}]: '${n.component}' children must be 'tr'")
+                }
+            }
+            i = i + 1
+        }
+        if mismatches > 20 {
+            errors.push("${path}: and ${mismatches - 20} more '${n.component}' children that are not 'tr'")
+        }
+    }
+    if n.component == "tr" {
+        if n.children.is_empty() {
+            errors.push("${path}: 'tr' needs at least one cell")
+        }
+        if n.children.len() > 64 {
+            errors.push("${path}: 'tr' has more than 64 cells")
+        }
+        let mismatches: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= n.children.len() || i >= 64 { break }
+            let cell = n.children[i].component.clone()
+            // Header rows are all header cells; body rows may mix a
+            // row-header th with td cells.
+            let bad = if parent == "thead" { cell != "th" }
+                      else { cell != "th" && cell != "td" }
+            if bad {
+                mismatches = mismatches + 1
+                if mismatches <= 20 {
+                    if parent == "thead" {
+                        errors.push("${path}.children[${i}]: 'thead' rows take only 'th' cells")
+                    } else {
+                        errors.push("${path}.children[${i}]: 'tr' children must be 'th' or 'td'")
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if mismatches > 20 {
+            errors.push("${path}: and ${mismatches - 20} more misplaced cells")
+        }
+    }
     if n.component == "option" {
         // Options only make sense inside a select; the parent check in
         // validate_node for other containers is handled by callers via
@@ -1243,7 +1401,8 @@ fn validate_node(mut errors: Vec<str>, mut count: u64, mut ids: Map<str, bool>,
         }
         validate_node(mut errors, mut count, mut ids, mut names,
                       "${path}.children[${i}]",
-                      child, depth + 1, child_in_form, child_in_get_form, limits)
+                      child, n.component.clone(), depth + 1, child_in_form,
+                      child_in_get_form, limits)
         i = i + 1
     }
     if parent_errors > 20 {
@@ -1257,8 +1416,8 @@ pub fn validate_with(n: Node, limits: Limits) -> Result<(), Vec<str>> {
     let count: u64 = 0
     let ids = Map.new<str, bool>()
     let names = Map.new<str, bool>()
-    validate_node(mut errors, mut count, mut ids, mut names, "root", n, 1,
-                  false, false,
+    validate_node(mut errors, mut count, mut ids, mut names, "root", n,
+                  "".clone(), 1, false, false,
                   effective_limits(limits))
     if errors.is_empty() { .Ok(()) } else { .Err(errors) }
 }
@@ -1418,6 +1577,40 @@ fn render_node(n: Node) -> str {
         },
         "progress" => {
             out.push("<label${class_attr(n, "")}>${escape_html(prop_text(n, "label"))}<progress${id_attr(n)} value=\"${prop_int(n, "value", 0)}\" max=\"${prop_int(n, "max", 0)}\"></progress></label>")
+        },
+        "table" => {
+            out.push("<table${class_attr(n, "")}${id_attr(n)}>")
+            if has_prop(n, "caption") {
+                out.push("<caption>${escape_html(prop_text(n, "caption"))}</caption>")
+            }
+            render_children(mut out, n)
+            out.push("</table>")
+        },
+        "thead" => {
+            out.push("<thead${class_attr(n, "")}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</thead>")
+        },
+        "tbody" => {
+            out.push("<tbody${class_attr(n, "")}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</tbody>")
+        },
+        "tr" => {
+            out.push("<tr${class_attr(n, "")}${id_attr(n)}>")
+            render_children(mut out, n)
+            out.push("</tr>")
+        },
+        "th" => {
+            let align = if has_prop(n, "align") { "genui-align-${prop_text(n, "align")}" } else { "".clone() }
+            let scope = if has_prop(n, "scope") {
+                " scope=\"${escape_html(prop_text(n, "scope"))}\""
+            } else { "".clone() }
+            out.push("<th${class_attr(n, align)}${id_attr(n)}${scope}>${escape_html(prop_text(n, "text"))}</th>")
+        },
+        "td" => {
+            let align = if has_prop(n, "align") { "genui-align-${prop_text(n, "align")}" } else { "".clone() }
+            out.push("<td${class_attr(n, align)}${id_attr(n)}>${escape_html(prop_text(n, "text"))}</td>")
         },
         _ => {},
     }
@@ -1875,7 +2068,7 @@ fn json_escape(s: str) -> str {
     // Start of the current verbatim run. Ordinary bytes (including
     // every byte of a multi-byte UTF-8 sequence) accumulate in the
     // run and are copied as one slice at the next escape; slicing
-    // s[i..i + 1] per byte panics inside a non-ASCII character.
+    // slicing one byte at a time panics inside a non-ASCII character.
     let start: u64 = 0
     loop {
         if i >= s.len() { break }
@@ -1900,10 +2093,11 @@ fn json_escape(s: str) -> str {
         else if b == 13 { rep = "\\r".clone() }
         else if b == 9 { rep = "\\t".clone() }
         else if b < 32 || b == 127 {
-            let hex = "0123456789abcdef"
+            let hex = ["0", "1", "2", "3", "4", "5", "6", "7",
+                       "8", "9", "a", "b", "c", "d", "e", "f"]
             let hi = (b / 16).to_u64()
             let lo = (b % 16).to_u64()
-            rep = "\\u00${hex[hi..hi + 1]}${hex[lo..lo + 1]}"
+            rep = "\\u00${hex[hi]}${hex[lo]}"
         }
         if !rep.is_empty() {
             out.push(s[start..i])

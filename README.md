@@ -28,7 +28,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-genui"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -72,7 +72,8 @@ let html = render(tree)   // Result<str, Vec<str>>
 
 Builders exist for every component (`card`, `row`, `section`, `badge`,
 `link`, `image`, `list`, `list_item`, `divider`, `form`, `input`,
-`textarea`, `select`, `option`, `checkbox`, `progress`), and
+`textarea`, `select`, `option`, `checkbox`, `progress`, `table`,
+`thead`, `tbody`, `tr`, `th`, `td`), and
 `with_text_prop` / `with_bool_prop` / `with_int_prop` / `with_child`
 adjust any node. Builders are immutable and clone the tree, so a
 long `with_child` chain is O(n²) — build wide trees in one call
@@ -130,6 +131,12 @@ instead.
 | `option` | `label`*, `value`*, `selected` | none |
 | `checkbox` | `id`, `name`*, `label`*, `checked`, `disabled` | none |
 | `progress` | `id`, `label`*, `value`* , `max`* (`value` ≤ `max`) | none |
+| `table` | `id`, `caption` | `thead`? then `tbody`+ only |
+| `thead` | `id` | `tr` only, at least one |
+| `tbody` | `id` | `tr` only, at least one |
+| `tr` | `id` | `th`/`td` only (header rows: `th` only), 1–64 cells |
+| `th` | `id`, `text`* (may be empty), `scope` (`col,row,colgroup,rowgroup`), `align` (`start,center,end`) | none |
+| `td` | `id`, `text`* (may be empty), `align` (`start,center,end`) | none |
 
 `*` marks a required prop. `tone` is one of
 `neutral,primary,success,warning,danger,muted`. Prop values are
@@ -148,7 +155,7 @@ stopping at the first. `validate(node)` and `is_valid(node)` check a
 tree without rendering; `render(node)` validates first and returns
 the errors instead of partial markup.
 
-- **Components**: only the twenty names above. `script`, `iframe`,
+- **Components**: only the twenty-six names above. `script`, `iframe`,
   `div`, `svg`, `math`, `foreignObject`, `annotation-xml`, and
   everything else are rejected, at any depth and in any letter case.
 - **Props**: only the listed names per component. Handler props
@@ -245,7 +252,12 @@ the errors instead of partial markup.
 - **Structure**: leaf components take no children, `list` takes only
   `list_item`, `select` takes only `option`, `option` and
   `list_item` belong only inside their parents, and forms do not
-  nest.
+  nest. Tables are structural only — `table` takes an optional
+  `thead` (first, at most one) then one or more `tbody`, sections
+  take only `tr`, header rows take only `th`, and cells are escaped
+  text leaves: no child components, links, handlers, URLs, or
+  `colspan`/`rowspan` can be expressed in a cell. Every row of a
+  table must have the same number of cells.
 
 ## Limits
 
@@ -254,8 +266,9 @@ per node, and 10,000 bytes per text prop. Pass your own `Limits` to
 `validate_with`, `render_with`, or `parse_spec_with` to tighten or
 loosen those bounds, up to hard ceilings no `Limits` can exceed:
 depth 512, 100,000 nodes, 10,000 children per node, and 1,000,000
-bytes per text prop. JSON parsing also caps the total number of JSON
-values in proportion to `max_nodes`, and conversion stops at the node
+bytes per text prop. Tables additionally cap at 500 rows and 64
+columns regardless of caller `Limits`. JSON parsing also caps the
+total number of JSON values in proportion to `max_nodes`, and conversion stops at the node
 cap instead of building the whole hostile tree first.
 
 ## Rendering
@@ -266,7 +279,9 @@ classes such as `genui-gap-md`, `genui-tone-success`, or
 `genui-variant-danger`. Layout, color, and spacing are entirely your
 CSS — the spec carries structure and intent, never style. Form
 controls render inside their `<label>`, headings use the real
-`h1`–`h6` level, and lists use `ul`/`ol` as requested.
+`h1`–`h6` level, lists use `ul`/`ol` as requested, and tables use
+real `table`/`thead`/`tbody`/`tr`/`th`/`td` with an optional
+escaped `caption` and `scope` on header cells.
 
 ## Example
 
@@ -283,7 +298,7 @@ blood test
 The suite covers builders, escaping, the component and prop
 allowlists, URL policy (including encoded and smuggled schemes),
 child rules, limits, JSON parsing strictness, and round-tripping.
-Tested with Blood toolchain 0.0.28.
+Tested with Blood toolchain 0.0.29.
 
 ## License
 

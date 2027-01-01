@@ -82,6 +82,14 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Added
 
+- Table components (`table`, `thead`, `tbody`, `tr`, `th`, `td`)
+  join the allowlist with structural validation only: optional
+  `thead` first (at most one), at least one `tbody`, header rows
+  take only `th`, cells are escaped-text leaves (no children, links,
+  handlers, URLs, or `colspan`/`rowspan` props), every row the same
+  width, hard caps of 500 rows and 64 columns independent of caller
+  `Limits`. `table` takes an optional escaped `caption`; `th` takes
+  an allowlisted `scope` and both cells an allowlisted `align`.
 - `input` gains an allowlisted `autocomplete` prop (`email`,
   `username`, `current-password`, `new-password`, `one-time-code`,
   …), rendered as the `autocomplete` attribute.
@@ -111,7 +119,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest.
+
+## [0.1.0] - 2027-01-01
 
 ### Added
 
